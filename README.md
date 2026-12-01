@@ -4,6 +4,10 @@
 ### Please note, this was created with the assistance of AI. For more details, click the message below
 - https://discord.com/channels/731205301247803413/1343725532004749322/1537272415548088391
 
+## Source Code
+- **Original source:** [imklubb-Archipelago-Games / worlds/toystory2](https://github.com/imklubb/imklubb-Archipelago-Games/tree/main/worlds/toystory2), where this apworld is developed.
+- Each release's source is also copied into this repo's [Source Code](Source%20Code) folder.
+
 # Toy Story 2 - Setup Guide
 
 This guide walks you through installing and playing the Toy Story 2: Buzz Lightyear
