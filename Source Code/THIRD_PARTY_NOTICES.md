@@ -80,3 +80,27 @@ licensed under Attribution-NonCommercial 4.0 International (CC BY-NC 4.0).
 https://creativecommons.org/licenses/by-nc/4.0/
 
 Modified for this project (Toy Story ball stars and a TS2 wordmark added).
+
+---
+
+## The PC version's add-ons (not bundled)
+
+None of these are in the apworld. When a player's game folder doesn't have them, the
+Toy Story 2 Client downloads them, unmodified, from each project's own official
+releases (see `pc_launcher.py`), and only the files listed are copied into the game
+folder.
+
+| Component | Author | License | Downloaded from |
+|---|---|---|---|
+| ToyStory2Fix (`dsound.dll`, `dsound.ini`, `scripts/ToyStory2Fix.asi`, `scripts/ToyStory2Fix.ini`) | RibShark; AndetSTK's fork; maintained by cheeseandcereal | GPL-3.0 | https://github.com/cheeseandcereal/ToyStory2Fix/releases |
+| DxWrapper (ToyStory2Fix's `dsound.dll`, its plugin loader) | Elisha Riedlinger | zlib | part of the ToyStory2Fix release |
+| WidescreenFixesPack code (in ToyStory2Fix) | ThirteenAG | MIT | part of the ToyStory2Fix release |
+| dgVoodoo2 (`MS/x86/DDraw.dll`, `MS/x86/D3DImm.dll`, `dgVoodoo.conf`, `dgVoodooCpl.exe`) | Dege | Freeware; see its redistribution rules | https://github.com/dege-diosg/dgVoodoo2/releases |
+| ToyStory2AP, the PC Archipelago plugin | cheeseandcereal | see its repository | https://github.com/woodys-workshop/ArchipelagoToyStory2PC/releases |
+
+Notes:
+- ToyStory2Fix's own `LICENSE.MD`, shipped in its releases, carries the full GPL-3.0,
+  DxWrapper and WidescreenFixesPack notices.
+- dgVoodoo2's terms are in Dege's readme ("Redistribution rights"):
+  http://dege.fw.hu/dgVoodoo2/ReadmeGeneral/ . A game mod may use unmodified
+  individual dgVoodoo files; dgVoodoo is never re-hosted or bundled by this project.

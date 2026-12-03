@@ -750,7 +750,9 @@ class RememberedShortcuts(DefaultOnToggle):
 
     Andy's Neighborhood: the rope.
     Construction Yard: the three elevator switches.
+    Al's Space Land: the cup on the arcade cabinet.
     Elevator Hop: the halfway switch, the top switch, and the elevator power.
+    Al's Penthouse: the six cannons.
 
     They're remembered for the whole seed, on any computer you play it on."""
     display_name = "Remembered Shortcuts"

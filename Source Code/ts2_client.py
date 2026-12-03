@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 from typing import TYPE_CHECKING, Optional
 
 from NetUtils import ClientStatus
@@ -98,8 +99,8 @@ SHARED_TOKENS_RECEIVED     = (0x1FFFE3, 1, "MainRAM")
 SHARED_LEVEL_UNLOCKS_LOW   = (0x1FFFE5, 1, "MainRAM")  # bitmask levels 7-14
 SHARED_LEVEL_UNLOCKS_HIGH  = (0x1FFFE7, 1, "MainRAM")  # bitmask levels 15-21
 SHARED_TICKETS_RECEIVED    = (0x1FFFE9, 1, "MainRAM")
-SHARED_LASER_LEVEL         = (0x1FFFEB, 1, "MainRAM")  # 0-3
-SHARED_SPIN_LEVEL          = (0x1FFFEC, 1, "MainRAM")  # 0-3 (Progressive Spin)
+SHARED_LASER_LEVEL         = (0x1FFFEB, 1, "MainRAM")  # 0-4 (4.0.0: 1 = no charge)
+SHARED_SPIN_LEVEL          = (0x1FFFEC, 1, "MainRAM")  # 0-4 (Progressive Spin)
 SHARED_MOVE_UNLOCKS_LOW    = (0x1FFFED, 1, "MainRAM")  # bitmask bits 0-7
 SHARED_MOVE_UNLOCKS_HIGH   = (0x1FFFEF, 1, "MainRAM")  # bit 0 = rope
 SHARED_BOSS_DEFEATS        = (0x1FFFF2, 1, "MainRAM")  # bitmask
@@ -405,8 +406,9 @@ def _cmd_jumpscare(self, mode: str = "") -> bool:
 def _cmd_missions(self) -> bool:
     """List your Star Command Missions, level by level."""
     handler = getattr(self.ctx, "client_handler", None)
-    if handler is None or not hasattr(handler, "missions_text"):
-        self.output("Connect to BizHawk with Toy Story 2 loaded first.")
+    if handler is None or not hasattr(handler, "missions_text") or not getattr(handler, "slot_data", None):
+        self.output("Connect to the room first." if is_pc(self.ctx)
+                    else "Connect to BizHawk with Toy Story 2 loaded first.")
         return False
     self.output(handler.missions_text(self.ctx, markup=False))
     return True
@@ -438,17 +440,28 @@ def _cmd_hint_rex(self, level: str = "") -> bool:
         if not usable:
             self.output(response)
             return False
+    spot = rex_hint_spot(ctx, sd, lvl)
+    if spot is None:
+        self.output(f"No hiding spot is recorded for {lvl} in this seed.")
+        return False
+    n, area = spot
+    self.output(f"Rex in {lvl} is hiding in Hiding Spot {n}: {area}.")
+    return True
+
+
+def rex_hint_spot(ctx, sd: dict, lvl: str):
+    """(spot number, area) for Rex in a level, or None; and remember it for the
+    seed, so Universal Tracker's /explain names the spot (UT watches this key:
+    found_entrances_datastorage_key in __init__.py). /hint_rex and the pause
+    menu's RANDOMIZER HINTS (4.0.0) both come here."""
+    from .rex_spots import REX_SPOTS
     try:
         n = int((sd.get("rex_spots") or {}).get(lvl, 0))
     except (TypeError, ValueError):
         n = 0
     spots = REX_SPOTS.get(lvl, [])
     if not 0 < n <= len(spots):
-        self.output(f"No hiding spot is recorded for {lvl} in this seed.")
-        return False
-    self.output(f"Rex in {lvl} is hiding in Hiding Spot {n}: {spots[n - 1].area}.")
-    # Remember it for the seed, so Universal Tracker's /explain names the spot
-    # (UT watches this key: found_entrances_datastorage_key in __init__.py).
+        return None
     try:
         from Utils import async_start
         key = f"ts2_rex_hints_{ctx.team or 0}_{ctx.slot}"
@@ -456,7 +469,7 @@ def _cmd_hint_rex(self, level: str = "") -> bool:
                                     "operations": [{"operation": "update", "value": {lvl: n}}]}]))
     except Exception:
         pass
-    return True
+    return n, spots[n - 1].area
 
 
 def _cmd_explain(self, location: str = "") -> bool:
@@ -523,6 +536,8 @@ def _cmd_skipvideos(self, level: str = "") -> bool:
     else:
         handler = getattr(ctx, "client_handler", None)
         target = SKIPVIDEO_LEVEL.get(getattr(handler, "_cur_level_id", None))
+        if target is None:
+            target = _pc_current_level(ctx)
     # base logic, then the skip tiers this seed's Skips setting allows (all
     # three before connecting)
     sd = getattr(getattr(ctx, "client_handler", None), "slot_data", None) or {}
@@ -568,16 +583,412 @@ except Exception:
     pass
 
 
+# ── PC VERSION (4.0.0) ──────────────────────────────────────
+# The client can sign in for the PC version too. There the game connects by
+# itself (the ToyStory2AP plugin), so the client joins the same slot as a
+# TRACKER: it never sends checks or deaths, it's there for the window -- the
+# coloured log, Universal Tracker, Missions, /explain, /skipvideos, /hint_rex.
+# On connect it writes the room into the plugin's INI and starts the game.
+
+
+def is_pc(ctx) -> bool:
+    return bool(getattr(ctx, "ts2_pc", False))
+
+
+def _pcl():
+    """pc_launcher (looked up, not imported by name: see __init__.py)."""
+    import sys
+    return sys.modules.get(__name__.rsplit(".", 1)[0] + ".pc_launcher")
+
+
+def _pc_current_level(ctx) -> Optional[str]:
+    """The level the PC game is in, from the key the plugin publishes (the
+    same one ts2.lua's client writes): its tab name -> the level's name."""
+    if not is_pc(ctx) or ctx.slot is None:
+        return None
+    tab = (getattr(ctx, "stored_data", {}) or {}).get(f"ts2_current_level_{ctx.slot}")
+    if not tab:
+        return None
+    for lid, t in LEVEL_TO_TAB.items():
+        if t == tab:
+            return SKIPVIDEO_LEVEL.get(lid)
+    return None
+
+
+def _game_side(name: str, fn):
+    """A command that changes the running game. On PC that's the plugin's own
+    window (F8), so say so instead of reaching for BizHawk."""
+    import functools
+
+    @functools.wraps(fn)
+    def wrapper(self, *args, **kwargs):
+        if is_pc(self.ctx):
+            self.output(f"On the PC version, type /{name} in the game's own Archipelago window "
+                        f"(press F8 in the game).")
+            return False
+        return fn(self, *args, **kwargs)
+    return wrapper
+
+
+async def pc_after_connect(ctx) -> None:
+    """On (re)connect in PC mode: write the room into the plugin's INI, and
+    start the game the first time if it isn't running yet."""
+    P = _pcl()
+    if P is None:
+        return
+    exe = P.get_game_exe()
+    if not exe:
+        # 4.0.0: open the picker rather than ask for /pcgame; choosing the
+        # game comes back here and starts it.
+        if not getattr(ctx, "_ts2_pc_picking", False):
+            from Utils import async_start
+            async_start(pc_choose_game(ctx))
+        return
+    missing = P.missing_parts(exe)
+    if missing:
+        pc_warn_missing(ctx, missing, exe)
+    if missing:
+        # Without them the game can't run or the plugin never loads;
+        # installing them comes back here.
+        logger.info(f"[TS2] PC: the game starts once {_pc_and(m[0] for m in missing)} "
+                    f"{'are' if len(missing) > 1 else 'is'} in its folder.")
+        return
+    url = getattr(ctx, "server_address", "") or ""
+    if url and "://" not in url:
+        url = "ws://" + url
+    slot = getattr(ctx, "auth", None) or getattr(ctx, "username", None) or ""
+    try:
+        P.write_ini(exe, P.ini_values(url, slot, getattr(ctx, "password", None) or ""))
+    except Exception as e:
+        logger.error(f"[TS2] PC: couldn't save the room for the game: {e}")
+        return
+    if getattr(ctx, "_ts2_pc_started", False):
+        logger.info("[TS2] PC: room saved for the game.")
+        return
+    ctx._ts2_pc_started = True
+    if P.game_running(exe):
+        logger.info("[TS2] PC: room saved. The game is already running; if it isn't connected, "
+                    "restart it so it reads the room.")
+        return
+    try:
+        P.launch_game(exe)
+        logger.info("[TS2] PC: room saved, starting the game. It connects by itself.")
+    except Exception as e:
+        logger.error(f"[TS2] PC: couldn't start the game: {e}")
+
+
+def pc_warn_missing(ctx, missing, exe) -> None:
+    """Name each missing PC part with a clickable link to get it, and offer to
+    install the ones the client can download."""
+    _send_parts(ctx, [{"type": "color", "color": "red",
+                       "text": f"[TS2] PC: the game folder ({os.path.dirname(exe)}) is missing:"}])
+    for name, what, url in missing:
+        _send_parts(ctx, [{"type": "color", "color": "red", "text": f"  {name}: {what} "},
+                          {"type": "color", "color": "blue", "text": url, "refs": [url]}])
+    P = _pcl()
+    names = P.installable([m[0] for m in missing]) if P is not None else []
+    if names:
+        pc_offer_parts(ctx, exe, names)
+
+
+def _pc_and(names) -> str:
+    names = list(names)
+    return names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1]
+
+
+def _pc_prompt(ctx, text: str, yes: str, on_yes, on_no, fallback: str) -> None:
+    """A two-button popup in the client window (or, without one, a line in
+    the log saying which command does it)."""
+    if getattr(ctx, "ui", None) is None:
+        logger.info(fallback)
+        return
+    try:
+        from kivy.clock import Clock
+        from kvui import ButtonsPrompt
+
+        def show(_dt):
+            box = {}
+
+            def answer(pressed):
+                if box.get("p") is not None:
+                    box["p"].dismiss()
+                (on_yes if str(pressed) == yes else on_no)()
+
+            box["p"] = ButtonsPrompt("Toy Story 2 PC", text, answer, yes, "Not now")
+            box["p"].auto_dismiss = False
+            box["p"].open()
+        Clock.schedule_once(show, 0.3)
+    except Exception:
+        logger.debug("[TS2] PC prompt failed", exc_info=True)
+        logger.info(fallback)
+
+
+def pc_offer_parts(ctx, exe: str, names) -> None:
+    """4.0.0: the PC version's parts aren't shipped with the apworld; offer to
+    download the missing ones from their official releases. Asked once per
+    game per session (/pcparts any time)."""
+    offered = getattr(ctx, "_ts2_parts_offered", None)
+    if offered is None:
+        offered = ctx._ts2_parts_offered = set()
+    if exe in offered or getattr(ctx, "_ts2_parts_busy", False):
+        return
+    offered.add(exe)
+    from Utils import async_start
+    _pc_prompt(
+        ctx,
+        f"Your game folder doesn't have {_pc_and(names)} yet. The PC version needs "
+        f"{'them' if len(names) > 1 else 'it'} to run and to load the Archipelago plugin.\n\n"
+        f"Download {'them' if len(names) > 1 else 'it'} from the official GitHub "
+        f"release{'s' if len(names) > 1 else ''} and install now?",
+        "Install", lambda: async_start(pc_install_parts(ctx, exe, names)),
+        lambda: logger.info("[TS2] PC: /pcparts downloads them whenever you're ready."),
+        f"[TS2] PC: type /pcparts to download {_pc_and(names)} from GitHub into the game folder.")
+
+
+async def pc_install_parts(ctx, exe: str = "", names=None, update: bool = False) -> bool:
+    """Download and install (or update) PC parts; then, if the room is
+    connected and nothing is missing, start the game."""
+    import asyncio
+    P = _pcl()
+    if P is None or getattr(ctx, "_ts2_parts_busy", False):
+        return False
+    exe = exe or P.get_game_exe()
+    if not exe:
+        logger.info("[TS2] PC: choose the game first (/pcgame).")
+        return False
+    names = list(names) if names else P.installable([m[0] for m in P.missing_parts(exe)])
+    if not names:
+        logger.info("[TS2] PC: nothing to download: the game folder has everything the client can install.")
+        return True
+    ctx._ts2_parts_busy = True
+    ok = True
+    try:
+        for name in names:
+            logger.info(f"[TS2] PC: {'updating' if update else 'downloading'} {name} from GitHub...")
+            try:
+                msg = await asyncio.get_running_loop().run_in_executor(
+                    None, lambda n=name: P.install_part(exe, n, update))
+                logger.info(f"[TS2] PC: {msg}")
+            except Exception as e:
+                ok = False
+                page = P.PARTS[name].page
+                _send_parts(ctx, [{"type": "color", "color": "red",
+                                   "text": f"[TS2] PC: couldn't {'update' if update else 'install'} "
+                                           f"{name}: {e} You can get it here: "},
+                                  {"type": "color", "color": "blue", "text": page, "refs": [page]}])
+    finally:
+        ctx._ts2_parts_busy = False
+    left = P.missing_parts(exe)
+    if left:
+        pc_warn_missing(ctx, left, exe)
+    elif is_pc(ctx) and ctx.slot is not None and not update:
+        await pc_after_connect(ctx)
+    else:
+        pc_say_connect(ctx, exe)
+    return ok
+
+
+async def pc_check_updates(ctx, exe: str = "", quiet: bool = True) -> None:
+    """4.0.0: once a session (or with /pcparts), see whether a newer release of
+    an installed part is out, and ask before updating it."""
+    import asyncio
+    P = _pcl()
+    if P is None:
+        return
+    exe = exe or P.get_game_exe()
+    if not exe or getattr(ctx, "_ts2_parts_busy", False):
+        return
+    found = []
+    for name in P.PARTS:
+        try:
+            got = await asyncio.get_running_loop().run_in_executor(
+                None, lambda n=name: P.update_available(exe, n))
+        except Exception as e:
+            logger.debug(f"[TS2] PC: update check for {name} failed: {e}")
+            continue
+        if got:
+            found.append((name, got[0], got[1]))
+    if not found:
+        if not quiet:
+            logger.info("[TS2] PC: everything the client installs is up to date.")
+        return
+    from Utils import async_start
+    lines = "\n".join(f"{n} {new} is out (you have {have})." for n, have, new in found)
+    names = [n for n, _h, _n in found]
+    _pc_prompt(
+        ctx,
+        f"{lines}\n\nUpdate now? Your own settings files stay as they are.",
+        "Update", lambda: async_start(pc_install_parts(ctx, exe, names, update=True)),
+        lambda: logger.info("[TS2] PC: /pcparts updates them whenever you're ready."),
+        f"[TS2] PC: {lines.replace(chr(10), ' ')} Type /pcparts to update.")
+
+
+def _cmd_pcparts(self) -> bool:
+    """PC version: download what the game folder is missing from the official
+    releases (the ToyStory2AP plugin, ToyStory2Fix, dgVoodoo2), and check for updates."""
+    from Utils import async_start
+    ctx = self.ctx
+
+    async def run():
+        await pc_install_parts(ctx)
+        await pc_check_updates(ctx, quiet=False)
+    async_start(run())
+    return True
+
+
+_cmd_installfix = _cmd_pcparts      # 4.0.0 test builds' name
+
+
+def pc_check_now(ctx) -> None:
+    """When PC is chosen: say what the game folder is missing, or that the game
+    hasn't been chosen yet."""
+    P = _pcl()
+    if P is None:
+        return
+    exe = P.get_game_exe()
+    if not exe:
+        from Utils import async_start
+        async_start(pc_choose_game(ctx))
+        return
+    missing = P.missing_parts(exe)
+    if missing:
+        pc_warn_missing(ctx, missing, exe)
+    pc_say_connect(ctx, exe)
+    if not getattr(ctx, "_ts2_updates_checked", False):
+        ctx._ts2_updates_checked = True
+        from Utils import async_start
+        async_start(pc_check_updates(ctx, exe))
+
+
+def pc_say_connect(ctx, exe: str) -> None:
+    """4.0.0: the PC twin of the PS1 line: what to do next, once the game is
+    known and can connect (its plugin is there), until the room is connected."""
+    P = _pcl()
+    if P is None or P.missing_parts(exe):
+        return
+    server = getattr(ctx, "server", None)
+    if ctx.slot is not None or (server is not None and getattr(server, "socket", None) is not None
+                                and not server.socket.closed):
+        return
+    logger.info("[TS2] Connect to your room (the box at the top) and the client opens "
+                "Toy Story 2 for you.")
+
+
+async def pc_choose_game(ctx) -> None:
+    """4.0.0: open a file picker for the PC game (toy2.exe) by itself, the
+    first time (or when the one chosen before has gone): when PC is chosen,
+    and when the room is connected without one. One picker at a time; /pcgame
+    opens it again any time."""
+    import asyncio
+    import Utils
+    P = _pcl()
+    if P is None or getattr(ctx, "_ts2_pc_picking", False):
+        return
+    ctx._ts2_pc_picking = True
+    try:
+        old = P.get_game_exe()
+        logger.info("[TS2] PC: choose the game (toy2.exe, in your Toy Story 2 PC folder) in the "
+                    "window that just opened.")
+        chosen = await asyncio.get_running_loop().run_in_executor(
+            None, lambda: Utils.open_filename("Choose the Toy Story 2 PC game (toy2.exe)",
+                                              (("Toy Story 2 (toy2.exe)", (".exe",)),), old))
+    except Exception as e:
+        logger.info(f"[TS2] PC: couldn't open a file picker ({e}). Type /pcgame followed by "
+                    f"the full path to toy2.exe instead.")
+        return
+    finally:
+        ctx._ts2_pc_picking = False
+    if not chosen:
+        logger.info("[TS2] PC: no game chosen. /pcgame opens the picker again.")
+        return
+    pc_game_chosen(ctx, chosen)
+
+
+def pc_game_chosen(ctx, chosen: str) -> None:
+    """Remember the game, say what its folder is missing, and if the room is
+    already connected, save the room for it and start it."""
+    P = _pcl()
+    if P is None:
+        return
+    try:
+        P.set_game_exe(chosen)       # host.yaml: toystory2_options.pc_game
+    except Exception as e:
+        logger.error(f"[TS2] PC: couldn't save the game's location to host.yaml: {e}")
+    logger.info(f"[TS2] Game set: {chosen}")
+    missing = P.missing_parts(chosen)
+    if missing:
+        pc_warn_missing(ctx, missing, chosen)
+    if is_pc(ctx) and ctx.slot is not None:
+        from Utils import async_start
+        async_start(pc_after_connect(ctx))
+    else:
+        pc_say_connect(ctx, chosen)
+
+
+def _cmd_pcgame(self, path: str = "") -> bool:
+    """PC version: choose the game (toy2.exe). Opens a file picker, or give the path."""
+    P = _pcl()
+    if P is None:
+        self.output("The PC part of the apworld didn't load.")
+        return False
+    ctx = self.ctx
+    if path.strip():
+        p = path.strip().strip('"')
+        if not os.path.isfile(p):
+            self.output(f"No file at {p}")
+            return False
+        pc_game_chosen(ctx, p)
+        return True
+    if getattr(ctx, "_ts2_pc_picking", False):
+        self.output("The game picker is already open.")
+        return False
+    from Utils import async_start
+    async_start(pc_choose_game(ctx))
+    return True
+
+
+def _cmd_launch(self) -> bool:
+    """Start the game: on PS1, BizHawk with the game and ts2.lua; on PC, save the
+    room for the game and start it."""
+    ctx = self.ctx
+    if not is_pc(ctx):
+        fn = getattr(ctx, "ts2_ps1_launch", None)
+        if fn is None:
+            self.output("Choose PS1 or PC first.")
+            return False
+        from Utils import async_start
+        async_start(fn(True))
+        return True
+    if ctx.slot is None:
+        self.output("Connect to the room first.")
+        return False
+    ctx._ts2_pc_started = False
+    from Utils import async_start
+    async_start(pc_after_connect(ctx))
+    return True
+
+
+try:
+    from MultiServer import mark_raw as _mark_raw2
+    _cmd_pcgame = _mark_raw2(_cmd_pcgame)          # paths have spaces
+except Exception:
+    pass
+
+
 # 3.4.1: every Toy Story 2 command, registered as soon as the client starts (it
 # used to be once BizHawk connected, so /help didn't list them until then).
 def ts2_commands() -> dict:
     return {
-        "speedup": _cmd_speedup,
-        "jumpscare": _cmd_jumpscare,
+        "speedup": _game_side("speedup", _cmd_speedup),
+        "jumpscare": _game_side("jumpscare", _cmd_jumpscare),
         "missions": _cmd_missions,
         "hint_rex": _cmd_hint_rex,
         "skipvideos": _cmd_skipvideos,
-        "coinlog": _cmd_coinlog,
+        "coinlog": _game_side("coinlog", _cmd_coinlog),
+        "pcgame": _cmd_pcgame,
+        "pcparts": _cmd_pcparts,
+        "installfix": _cmd_installfix,
+        "launch": _cmd_launch,
     }
 
 
@@ -608,6 +1019,9 @@ def ts2_command_summary(processor_cls=None) -> str:
         ("/missions", "your Star Command Missions"),
         ("/jumpscare [full|quiet|off]", "how the Jump Scare Trap plays"),
         ("/speedup [on|off]", "Quick Loads: fast-forward the loading screens"),
+        ("/launch", "start the game (PS1: BizHawk with ts2.lua; PC: the game)"),
+        ("/pcgame", "PC version: choose where the game is"),
+        ("/pcparts", "PC version: install or update the plugin, ToyStory2Fix and dgVoodoo2"),
     ]
     w = max(len(r[0]) for r in rows)
     return "Toy Story 2 commands (/help lists every command):\n" + \
@@ -737,10 +1151,32 @@ def _cmd_speedup(self, state: str = "") -> bool:
 # 0x1FEC20 quick loads, 0x1FEC21 feature flags, 0x1FEC22-23 missions, 0x1FEC24 level live,
 # 0x1FEC25-26 challenge, 0x1FEC27 debug log, 0x1FEC28-2B spin meter mirror (lua only).
 # 3.2.0: 0x1FEC2C remembered shortcuts, 0x1FEC2D-31 sound traps / Eject Buzz /
-# Buzz Quip queues. 3.3.0: 0x1FEC32 Jump Scare queue. free: 0x1FEC33 - 0x1FEC3F. The Lua's own scratch: music
+# Buzz Quip queues. 3.3.0: 0x1FEC32 Jump Scare queue. 4.0.0: 0x1FEC33 remembered
+# shortcuts bits 8-13. free: 0x1FEC34 - 0x1FEC3F. The Lua's own scratch: music
 # redirect 0x1FEC80 - 0x1FECCB, Rex stubs 0x1FECD0 - 0x1FED1F, sound scripts
 # 0x1FED40 - 0x1FED7F (0x1FEC40 - 0x1FEC65 is the Potato Head reward buffer).
-SHORTCUT_ADDR                   = (0x1FEC2C, 1, "MainRAM")   # both ways: bit per shortcut
+SHORTCUT_ADDR                   = (0x1FEC2C, 1, "MainRAM")   # both ways: bit per shortcut (0-7)
+SHORTCUT_HI_ADDR                = (0x1FEC33, 1, "MainRAM")   # 4.0.0: bits 8-13
+SHORTCUT_MASK                   = 0x3FFF
+# 4.0.0: the pause menu's RANDOMIZER HINTS (ts2.lua TS2Q). Unused kernel memory
+# (zero in every dump), next to the Souls / jump scare stubs at 0x00F000-0x00F4FF.
+#   0x00F600 tag 0xC7, 0x00F601 bit0 Rex page / bit1 missions page,
+#   0x00F602 stars have, 0x00F603 stars needed, 0x00F604 15 bytes: 10 levels x
+#   6 missions x 2 bits (0 not in the pool, 1 open, 2 out of logic, 3 done),
+#   0x00F613 stars sent. Lua -> client 0x00F620: Rex hint wanted for level 1-10
+#   (client clears); client -> lua 0x00F621 the level answered, 0x00F622 64 bytes.
+HINTS_ADDR                      = 0x00F600
+HINTS_LEN                       = 0x14
+HINTS_TAG                       = 0xC7
+REX_ASK_ADDR                    = 0x00F620
+REX_ANSWER_LVL_ADDR             = 0x00F621
+REX_ANSWER_ADDR                 = 0x00F622
+REX_ANSWER_LEN                  = 64
+# 4.0.0: Pizza Planet tokens you've got, per Level Select card (hover 7-21), the
+# game's own bits (1 Hamm, 2 Missing Toys, 4 Race, 8 Hidden, 16 Boss): the map
+# shows them as icons, like the vanilla game. Read only with HINTS_TAG present.
+TOKEN_ICONS_ADDR                = 0x00F670
+TOKEN_ICONS_LEN                 = 15
 SHARED_TRAP_EJECT_BUZZ          = (0x1FEC2D, 1, "MainRAM")
 SHARED_TRAP_NO_TIME_TO_LOSE     = (0x1FEC2E, 1, "MainRAM")
 SHARED_TRAP_WHOA                = (0x1FEC2F, 1, "MainRAM")
@@ -893,7 +1329,7 @@ LUA_BEACON_BEAT, LUA_BEACON_ERR = 4, 5
 LUA_BEACON_VER                  = 6             # major, minor, patch
 
 # ── environment checks (2.3.0) ──────────────────────────────────────────────
-EXPECTED_LUA_VERSION            = (3, 4, 1)     # must match TS2_VERSION in ts2.lua
+EXPECTED_LUA_VERSION            = (4, 0, 0)     # must match TS2_VERSION in ts2.lua
 MIN_AP_VERSION                  = (0, 6, 4)     # must match archipelago.json
 
 # Disc check. Every address ts2.lua patches is revision-specific, so on the wrong
@@ -1196,6 +1632,89 @@ TRAP_ITEM_TO_ADDR = {
     "Buzz Is Hearing Voices Trap": SHARED_TRAP_HEARING_VOICES,
     "Jump Scare Trap":          SHARED_TRAP_JUMP_SCARE,
 }
+
+# One-shot filler -> its delivery queue (the traps above are one-shots too).
+ONE_SHOT_TO_ADDR = {
+    "1 Life":          SHARED_FILLER_EXTRA_LIFE,
+    "Extra Battery":   SHARED_FILLER_HEALTH_UP,
+    "Invincible Buzz": SHARED_FILLER_INVINCIBLE_BUZZ,
+    "Buzz Quip":       SHARED_FILLER_BUZZ_QUIP,
+}
+
+
+def _delivered_file():
+    """4.0.0 (#42): where this computer keeps how many of each one-shot item it
+    has handed to the game, per seed and slot."""
+    try:
+        import Utils
+        if hasattr(Utils, "cache_path"):
+            return Utils.cache_path("toystory2", "delivered.json")
+        return Utils.user_path("toystory2_delivered.json")
+    except Exception:
+        return None
+
+
+def _delivered_read_all() -> dict:
+    import json
+    import os
+    path = _delivered_file()
+    if not path or not os.path.isfile(path):
+        return {}
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _delivered_load(key):
+    """This seed and slot's record ({item name: count}), or None if there is none."""
+    if not key:
+        return None
+    rec = _delivered_read_all().get(key)
+    if not isinstance(rec, dict):
+        return None
+    try:
+        return {str(k): int(v) for k, v in rec.get("counts", {}).items()}
+    except Exception:
+        return None
+
+
+def _delivered_by_addr(counts: dict) -> dict:
+    """A record ({item name: count}) as the client's {queue address: count}."""
+    out = {}
+    for name, n in (counts or {}).items():
+        a = (TRAP_ITEM_TO_ADDR.get(name) or ONE_SHOT_TO_ADDR.get(name) or (None,))[0]
+        if a is not None:
+            out[a] = out.get(a, 0) + int(n)
+    return out
+
+
+def _delivered_save(key, counts: dict) -> None:
+    """Store the record, keeping the 40 most recent seeds."""
+    if not key:
+        return
+    import json
+    import os
+    import time
+    path = _delivered_file()
+    if not path:
+        return
+    try:
+        data = _delivered_read_all()
+        data[key] = {"t": time.time(), "counts": {k: int(v) for k, v in counts.items()}}
+        if len(data) > 40:
+            keep = sorted(data, key=lambda k: data[k].get("t", 0) if isinstance(data[k], dict) else 0)[-40:]
+            data = {k: data[k] for k in keep}
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+        os.replace(tmp, path)
+    except Exception:
+        logger.debug("[TS2] could not save the delivered-items record", exc_info=True)
+
 
 # Coin bundle item -> shared address
 COIN_BUNDLE_TO_ADDR = {
@@ -1984,6 +2503,23 @@ class ToyStory2Client(BizHawkClient):
             # has progress, already-received one-shot filler/traps must NOT be
             # replayed (lives refilled, batteries re-granted, traps re-fired).
             self._seed_delivered = True
+            # 4.0.0 (#42): how many of each one-shot this computer has actually
+            # handed to the game is kept in a small local file per seed and slot,
+            # so a reconnect delivers what arrived while the client was closed
+            # (once) instead of skipping it. Local rather than DataStorage so two
+            # co-op players on one slot each still get their own.
+            _dseed = (self.slot_data.get("seed_name")
+                      or getattr(ctx, "server_seed_name", None)
+                      or getattr(ctx, "seed_name", None) or "")
+            self._dlv_key = f"{_dseed}_{args.get('team', 0)}_{args.get('slot', 0)}" if _dseed else None
+            self._dlv_names = _delivered_load(self._dlv_key)
+            self._dlv_dirty = False
+            if self._dlv_names is None and self._dlv_key and not args.get("checked_locations"):
+                # A seed with nothing checked yet starts its record now, empty, so
+                # from the first item on every delivery is counted (a slot that
+                # starts with no items used to count its first one as delivered).
+                self._dlv_names = {}
+                _delivered_save(self._dlv_key, {})
             # On-screen item feed tracking
             self._feed_item_index = 0
             self._feed_checked = set()
@@ -2004,7 +2540,16 @@ class ToyStory2Client(BizHawkClient):
             # killed the player's Buzz.)
             self._pending_deaths = 0
             self._death_from_link = False
-            if self.slot_data.get("death_link", 0):
+            if is_pc(ctx):
+                # 4.0.0: the PC game handles DeathLink itself; this tracker
+                # connection only follows the level and saves the room.
+                import asyncio as _asyncio
+                try:
+                    ctx.set_notify(f"ts2_current_level_{args.get('slot', ctx.slot)}")
+                except Exception:
+                    pass
+                _asyncio.create_task(pc_after_connect(ctx))
+            elif self.slot_data.get("death_link", 0):
                 import asyncio as _asyncio
                 _asyncio.create_task(ctx.update_death_link(True))
 
@@ -2037,7 +2582,7 @@ class ToyStory2Client(BizHawkClient):
                 and isinstance(args.get("keys"), dict) and self._sc_key in args["keys"]:
             # 3.2.0 Remembered Shortcuts: the stored mask (None = nothing yet).
             try:
-                self._sc_saved = int(args["keys"].get(self._sc_key) or 0) & 0x7F
+                self._sc_saved = int(args["keys"].get(self._sc_key) or 0) & SHORTCUT_MASK
             except Exception:
                 self._sc_saved = 0
             # The same reply can carry the coin keys too: fall through to them.
@@ -2068,7 +2613,7 @@ class ToyStory2Client(BizHawkClient):
         elif cmd == "SetReply" and args.get("key") and args.get("key") == getattr(self, "_sc_key", None):
             # A shortcut opened on another client of this slot (co-op).
             try:
-                self._sc_saved = (self._sc_saved or 0) | (int(args.get("value") or 0) & 0x7F)
+                self._sc_saved = (self._sc_saved or 0) | (int(args.get("value") or 0) & SHORTCUT_MASK)
             except Exception:
                 pass
 
@@ -2107,7 +2652,10 @@ class ToyStory2Client(BizHawkClient):
         writes it back, so a shortcut stays open on any computer, after a
         BizHawk restart, and for a co-op partner.
           bit0 Andy's Neighborhood rope, bit1-3 Construction Yard switches 1-3,
-          bit4-6 Elevator Hop halfway switch / top switch / elevator power."""
+          bit4-6 Elevator Hop halfway switch / top switch / elevator power,
+          bit7 Al's Space Land arcade cup, bits8-13 Al's Penthouse cannons
+          (4.0.0; the PC version's bits on the same key, so one slot shares them).
+        Bits 0-7 are SHORTCUT_ADDR, 8-13 SHORTCUT_HI_ADDR."""
         if not self.slot_data.get("remembered_shortcuts", 0):
             return
         if not getattr(self, "_sc_key", None):
@@ -2124,7 +2672,8 @@ class ToyStory2Client(BizHawkClient):
         if self._sc_saved is None:
             return                          # wait for the server's answer
         try:
-            b = (await read(ctx.bizhawk_ctx, [SHORTCUT_ADDR]))[0][0] & 0x7F
+            lo, hi = await read(ctx.bizhawk_ctx, [SHORTCUT_ADDR, SHORTCUT_HI_ADDR])
+            b = (lo[0] | (hi[0] << 8)) & SHORTCUT_MASK
         except Exception:
             return
         union = b | self._sc_saved
@@ -2137,7 +2686,8 @@ class ToyStory2Client(BizHawkClient):
             except Exception:
                 pass
         if b != union:
-            await write(ctx.bizhawk_ctx, [(SHORTCUT_ADDR[0], [union], "MainRAM")])
+            await write(ctx.bizhawk_ctx, [(SHORTCUT_ADDR[0], [union & 0xFF], "MainRAM"),
+                                          (SHORTCUT_HI_ADDR[0], [(union >> 8) & 0x3F], "MainRAM")])
 
     def _merge_coin_store(self, val) -> int:
         """Union a stored coin set into _coins_collected; returns how many new.
@@ -2244,6 +2794,9 @@ class ToyStory2Client(BizHawkClient):
 
             # Star Command Missions: a mission's star goes out with its check.
             await self._process_missions(ctx)
+
+            # The pause menu's RANDOMIZER HINTS (4.0.0).
+            await self._publish_hints(ctx)
 
             # Handle death link (only during active gameplay, so health reading 0
             # during a level load/transition can't be mistaken for a death).
@@ -2633,9 +3186,33 @@ class ToyStory2Client(BizHawkClient):
 
     # ── PROCESS RECEIVED ITEMS ────────────────────────────────
 
+    def _bundle_cap(self, addr) -> int:
+        """4.0.0: the most Coin Bundles a level's coin total takes, the same
+        limit ts2.lua checks: ceil(level coin total / received bundle size).
+        0 when slot_data doesn't say (no cap)."""
+        level = next((n[len("Coin Bundle - "):] for n, a in COIN_BUNDLE_TO_ADDR.items() if a == addr), None)
+        totals = self.slot_data.get("coin_totals") or {}
+        size = int(self.slot_data.get("coinsanity_received_bundle_size", 5) or 0)
+        # The same 200 ceiling the client writes to COIN_TOTAL_BASE for the Lua.
+        total = max(0, min(200, int(totals.get(level, 0) or 0))) if level else 0
+        if total <= 0 or size <= 0:
+            return 0
+        return -(-total // size)
+
     async def _process_items(self, ctx: "BizHawkClientContext") -> None:
         if not ctx.items_received:
-            return
+            # 4.0.0 (#42): nothing received means nothing delivered. Settle the
+            # connect-time seeding now, or a slot that starts with no items kept
+            # it pending and counted its first real item as already delivered.
+            if self._seed_delivered and getattr(self, "_dlv_names", None) is not None:
+                self._seed_delivered = False
+                self._delivered = _delivered_by_addr(self._dlv_names)
+            # 4.0.0: and carry on. This used to return here, which skipped every
+            # write below until the first item arrived: a Linear seed (nothing to
+            # start with, unlike Open's starting Level Unlocks) played its first
+            # level with no souls hidden, and no missions, Challenge, coin or toy
+            # state either. With an empty list they all write their "nothing yet"
+            # values, which is what they should say.
 
         # Authoritative rebuild: compute token/laser/move/unlock/ticket state from
         # the FULL received-items list every pass, starting from zero. We do NOT
@@ -2662,11 +3239,12 @@ class ToyStory2Client(BizHawkClient):
             if item_name == "Pizza Planet Token":
                 token_count = min(token_count + 1, 99)
             elif item_name == "Progressive Laser":
-                laser_level = min(laser_level + 1, 3)
+                laser_level = min(laser_level + 1, 4)
             elif item_name == "Progressive Spin":
-                # Level 1 = the base spin move (bit 0, same as the old "Spin" item);
-                # levels 2-3 are upgrades the Lua applies from SHARED_SPIN_LEVEL.
-                spin_level = min(spin_level + 1, 3)
+                # Level 1 = the base spin move (bit 0, same as the old "Spin" item),
+                # without the charge (4.0.0); levels 2-4 are the game's charge and
+                # the upgrades, which the Lua applies from SHARED_SPIN_LEVEL.
+                spin_level = min(spin_level + 1, 4)
                 moves_low |= (1 << 0)
             elif item_name in MOVE_BITS_LOW:
                 moves_low |= (1 << MOVE_BITS_LOW[item_name])
@@ -2730,35 +3308,35 @@ class ToyStory2Client(BizHawkClient):
         # total from the full item list and push only the new delta into the
         # queue, adding to whatever the Lua hasn't consumed yet.
         queue_targets: dict = {}  # addr(int) -> total count that should be delivered
+        addr_name: dict = {}      # addr(int) -> item name (4.0.0: the local record)
         for item in ctx.items_received:
             item_name = ctx.item_names.lookup_in_game(item.item)
             if item_name is None:
                 continue
             if item_name in TRAP_ITEM_TO_ADDR:
                 a = TRAP_ITEM_TO_ADDR[item_name][0]
-                queue_targets[a] = queue_targets.get(a, 0) + 1
-            elif item_name == "1 Life":
-                a = SHARED_FILLER_EXTRA_LIFE[0]
-                queue_targets[a] = queue_targets.get(a, 0) + 1
-            elif item_name == "Extra Battery":
-                a = SHARED_FILLER_HEALTH_UP[0]
-                queue_targets[a] = queue_targets.get(a, 0) + 1
-            elif item_name == "Invincible Buzz":
-                a = SHARED_FILLER_INVINCIBLE_BUZZ[0]
-                queue_targets[a] = queue_targets.get(a, 0) + 1
-            elif item_name == "Buzz Quip":
-                a = SHARED_FILLER_BUZZ_QUIP[0]
-                queue_targets[a] = queue_targets.get(a, 0) + 1
+            elif item_name in ONE_SHOT_TO_ADDR:
+                a = ONE_SHOT_TO_ADDR[item_name][0]
+            else:
+                continue
+            queue_targets[a] = queue_targets.get(a, 0) + 1
+            addr_name[a] = item_name
 
-        # One-time seed on (re)connect: if the player is resyncing into a game
-        # that already has progress (checked_locations is non-empty), treat every
-        # filler/trap already in items_received as ALREADY delivered, so the resync
-        # does not replay them (refill lives, re-grant batteries, re-fire traps).
-        # A brand-new game has no checks yet, so first-time filler still delivers.
+        # One-time seed on (re)connect. 4.0.0 (#42): start from this computer's
+        # record of what it actually delivered for this seed and slot, so items
+        # sent while the client was closed are delivered now, once (ts2.lua holds
+        # them until Buzz is in a level). With no record -- a seed begun on an
+        # older client, or another computer -- fall back to the old rule: if the
+        # game already has progress, count everything received so far as
+        # delivered, so nothing is replayed (lives refilled, traps re-fired). A
+        # brand-new game has no checks yet, so its first filler still delivers.
         if self._seed_delivered:
             self._seed_delivered = False
-            if ctx.checked_locations:
+            if getattr(self, "_dlv_names", None) is not None:
+                self._delivered = _delivered_by_addr(self._dlv_names)
+            elif ctx.checked_locations:
                 self._delivered = dict(queue_targets)
+            self._dlv_dirty = True
 
         for a, target in queue_targets.items():
             delivered = self._delivered.get(a, 0)
@@ -2768,6 +3346,11 @@ class ToyStory2Client(BizHawkClient):
                 cur = (await read(ctx.bizhawk_ctx, [(a, 1, "MainRAM")]))[0][0]
                 writes.append((a, [min(cur + delta, 255)], "MainRAM"))
                 self._delivered[a] = target
+                self._dlv_dirty = True
+            elif delta < 0:
+                # The record is ahead of the item list (a reply still on its way):
+                # never take back, just wait for the items to catch up.
+                pass
 
         # Write accumulated authoritative state
         writes += [
@@ -2886,6 +3469,13 @@ class ToyStory2Client(BizHawkClient):
             SHARED_COIN_ITEM_AIRPORT, SHARED_COIN_ITEM_TARMAC,
         ):
             count = coin_counts.get(addr, 0)
+            # 4.0.0 (#41): cap at the level's own bundle count. Copies from
+            # start_inventory, !getitem or /send can push the count past it,
+            # and ts2.lua reads anything above that as RAM garbage (0 coins).
+            # Generation counts them with no limit, so a full wallet is right.
+            cap = self._bundle_cap(addr)
+            if cap:
+                count = min(count, cap)
             writes.append((addr[0], [min(count, 255)], "MainRAM"))
 
         # ── MISSING TOYS (received-item count) ────────────────
@@ -2939,6 +3529,16 @@ class ToyStory2Client(BizHawkClient):
 
         if writes:
             await write(ctx.bizhawk_ctx, writes)
+
+        # 4.0.0 (#42): record what has now been handed to the game. Only after
+        # the write above went through, so a failed write is retried, not lost.
+        if getattr(self, "_dlv_dirty", False):
+            self._dlv_dirty = False
+            names = dict(getattr(self, "_dlv_names", None) or {})
+            for a, n in addr_name.items():
+                names[n] = self._delivered.get(a, 0)
+            self._dlv_names = names
+            _delivered_save(getattr(self, "_dlv_key", None), names)
 
         self.last_item_index = len(ctx.items_received)
 
@@ -5039,15 +5639,38 @@ class ToyStory2Client(BizHawkClient):
         met, why, _short = self._missions_status(ctx)
         return met, why
 
+    def _stars_received(self, ctx) -> int:
+        """How many Mission Star items the slot has received (4.0.0)."""
+        n = 0
+        for item in ctx.items_received:
+            if ctx.item_names.lookup_in_game(item.item) == "Mission Star":
+                n += 1
+        return n
+
+    def _extra_stars(self, ctx) -> int:
+        """Mission Stars received beyond the finished missions (4.0.0): a star
+        an admin sent with /send, or one from start_inventory. Generation counts
+        the star ITEMS for a combined pool, so the client has to as well (#39),
+        and a sent star is how an admin finishes the missions for a player who
+        can't. Each finished mission's own star arrives as an item too, so only
+        the stars above that count are extra."""
+        done = sum(1 for m in self._missions() if self._mission_done(ctx, m))
+        return max(0, self._stars_received(ctx) - done)
+
     def _missions_status(self, ctx) -> tuple:
-        """(met, what's missing, how many stars short in total)."""
+        """(met, what's missing, how many stars short in total).
+
+        4.0.0: extra Mission Stars (see _extra_stars) count too. Combined: all
+        of them. Per category: the stars are identical, so the extras fill
+        whichever categories are short."""
         required = self.slot_data.get("mission_required") or {}
         if not required:
             return True, "", 0
         ms = self._missions()
+        extra = self._extra_stars(ctx)
         if "combined" in required:
             need = int(required["combined"])
-            got = sum(1 for m in ms if self._mission_done(ctx, m))
+            got = sum(1 for m in ms if self._mission_done(ctx, m)) + extra
             if got >= need:
                 return True, "", 0
             return False, f"{need} Mission Stars (you have {got})", need - got
@@ -5055,10 +5678,16 @@ class ToyStory2Client(BizHawkClient):
         short, total = [], 0
         for cat, need in required.items():
             got = sum(1 for m in ms if m.category == cat and self._mission_done(ctx, m))
-            if got < int(need):
+            gap = int(need) - got
+            if gap > 0 and extra > 0:
+                used = min(gap, extra)
+                extra -= used
+                got += used
+                gap -= used
+            if gap > 0:
                 label = CATEGORY_BY_KEY[cat].label if cat in CATEGORY_BY_KEY else cat
                 short.append(f"{need} {label} Mission Stars (you have {got})")
-                total += int(need) - got
+                total += gap
         return (not short), ", ".join(short), total
 
     async def _process_missions(self, ctx) -> None:
@@ -5092,6 +5721,95 @@ class ToyStory2Client(BizHawkClient):
                 import traceback
                 logger.error("[TS2] Star Command Missions failed:\n" + traceback.format_exc())
 
+    def _hints_bytes(self, ctx) -> bytes:
+        """The pause menu's RANDOMIZER HINTS block (see HINTS_ADDR)."""
+        from .missions import CATEGORY_BY_KEY, COIN_LEVELS
+        sd = self.slot_data
+        ms = self._missions()
+        buf = bytearray(HINTS_LEN)
+        buf[0] = HINTS_TAG
+        buf[1] = (1 if sd.get("rexsanity", 0) == 2 else 0) | (2 if ms else 0)
+        if ms:
+            # Out of logic only when Universal Tracker is there and has worked
+            # the logic out (an empty list before its first pass is "unknown").
+            core = getattr(ctx, "tracker_core", None)
+            in_logic = getattr(core, "locations_available", None) if core is not None else None
+            in_logic = set(in_logic) if in_logic else None
+            names = self._location_map(ctx)
+            done_n = 0
+            for m in ms:
+                cat = CATEGORY_BY_KEY.get(m.category)
+                if cat is None or m.level not in COIN_LEVELS:
+                    continue
+                if self._mission_done(ctx, m):
+                    v = 3
+                    done_n += 1
+                elif in_logic is not None and names.get(m.location) not in in_logic:
+                    v = 2
+                else:
+                    v = 1
+                k = COIN_LEVELS.index(m.level) * 6 + cat.index
+                buf[4 + k // 4] |= v << ((k % 4) * 2)
+            extra = self._extra_stars(ctx)
+            required = sd.get("mission_required") or {}
+            need = int(required["combined"]) if "combined" in required else sum(int(v) for v in required.values())
+            buf[2] = min(255, done_n + extra)
+            buf[3] = min(255, need)
+            buf[0x13] = min(255, extra)
+        return bytes(buf)
+
+    def _token_icon_bytes(self, ctx) -> bytes:
+        """Per Level Select card, the token checks this slot has (TOKEN_ICONS_ADDR)."""
+        buf = bytearray(TOKEN_ICONS_LEN)
+        names = self._location_map(ctx)
+        done = ctx.checked_locations
+        for level_id, hover in TOKEN_HOVER_BY_LEVEL.items():
+            level_name = TOKEN_LEVEL_NAME_BY_LEVEL.get(level_id)
+            if level_name is None or not 7 <= hover <= 21:
+                continue
+            bits = 0
+            for bit_val, token_name in TOKEN_BIT_TO_NAME.items():
+                lid = names.get(f"{level_name} - {token_name}")
+                if lid is not None and lid in done:
+                    bits |= bit_val
+            buf[hover - 7] = bits
+        return bytes(buf)
+
+    async def _publish_hints(self, ctx) -> None:
+        """Keep the hints block current, and answer a Rex hint asked for from
+        the pause menu (the same answer /hint_rex gives, remembered the same way)."""
+        try:
+            new = self._hints_bytes(ctx)
+            cur, ask = await read(ctx.bizhawk_ctx, [(HINTS_ADDR, HINTS_LEN, "MainRAM"),
+                                                    (REX_ASK_ADDR, 1, "MainRAM")])
+            writes = []
+            if bytes(cur) != new:
+                writes.append((HINTS_ADDR, list(new), "MainRAM"))
+            icons = self._token_icon_bytes(ctx)
+            cur_icons = (await read(ctx.bizhawk_ctx, [(TOKEN_ICONS_ADDR, TOKEN_ICONS_LEN, "MainRAM")]))[0]
+            if bytes(cur_icons) != icons:
+                writes.append((TOKEN_ICONS_ADDR, list(icons), "MainRAM"))
+            idx = ask[0]
+            if idx:
+                from .missions import COIN_LEVELS
+                text = "rex isn't hiding in this seed"
+                if 1 <= idx <= len(COIN_LEVELS) and self.slot_data.get("rexsanity", 0) == 2:
+                    lvl = COIN_LEVELS[idx - 1]
+                    spot = rex_hint_spot(ctx, self.slot_data, lvl)
+                    if spot is None:
+                        text = f"no hiding spot is recorded for {lvl}"
+                    else:
+                        text = f"{lvl}: hiding spot {spot[0]}, {spot[1]}"
+                        logger.info(f"[TS2] Rex in {lvl} is hiding in Hiding Spot {spot[0]}: {spot[1]}.")
+                data = text.lower().encode("ascii", "replace")[:REX_ANSWER_LEN - 1]
+                writes += [(REX_ANSWER_ADDR, list(data.ljust(REX_ANSWER_LEN, b"\0")), "MainRAM"),
+                           (REX_ANSWER_LVL_ADDR, [idx], "MainRAM"),
+                           (REX_ASK_ADDR, [0], "MainRAM")]
+            if writes:
+                await write(ctx.bizhawk_ctx, writes)
+        except Exception as e:
+            logger.debug(f"[TS2] hints block: {e}")
+
     def missions_text(self, ctx, markup: bool = True) -> str:
         """The Missions tab / /missions listing, grouped by level."""
         ms = self._missions()
@@ -5119,6 +5837,10 @@ class ToyStory2Client(BizHawkClient):
                 label = c.label if c else cat
                 txt = f"  {label}: {got}/{need} needed ({pool} in your pool)"
                 lines.append(col(txt, done_col) if got >= int(need) else txt)
+        extra = self._extra_stars(ctx)
+        if extra:
+            lines.append(f"Plus {extra} Mission Star{'s' if extra != 1 else ''} received outside a mission"
+                         " (sent, or a starting item). They count toward any category.")
         lines.append(col("Mission Stars complete!", done_col) if met else f"Still needed: {why}")
         lines.append("")
         for lv in COIN_LEVELS:

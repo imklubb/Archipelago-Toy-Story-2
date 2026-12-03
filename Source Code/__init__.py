@@ -163,7 +163,7 @@ try:
         else:
             logging.getLogger("Client").warning(text)
 
-    def _ts2_check_installed_lua(ctx):
+    def _ts2_check_installed_lua(ctx, quiet=False):
         """Guard 1: make Archipelago/data/lua/ts2.lua the bundled version."""
         import os
         import pkgutil
@@ -180,9 +180,13 @@ try:
         exists = os.path.isfile(path)
         if exists:
             with open(path, "rb") as f:
-                have = _ts2_lua_version(f.read().decode("utf-8", "replace"))
-            if have is not None and have >= want:
-                return want                 # current, or a newer dev build
+                current = f.read()
+            have = _ts2_lua_version(current.decode("utf-8", "replace"))
+            # Kept when it's this exact file or a newer version (a dev build);
+            # the same version with different contents (an earlier build of
+            # this release) is replaced too.
+            if have is not None and (have > want or (have == want and current == bundled)):
+                return want
         old_name = "an old ts2.lua" if have is None else "ts2.lua v%d.%d.%d" % have
         try:
             os.makedirs(lua_dir, exist_ok=True)
@@ -200,16 +204,17 @@ try:
                 "yourself, then load it in BizHawk's Lua Console."
                 % (path, old_name if exists else "missing", *want, exc))
             return want
-        if exists:
+        if quiet:
+            pass                    # the client is about to open BizHawk with it
+        elif exists:
             _ts2_say(ctx,
                 "[TS2] Your %s was replaced with ts2.lua v%d.%d.%d from this release "
                 "(the old one is saved as ts2.lua.old in %s). If BizHawk already has "
                 "ts2.lua open, reload it: in the Lua Console, remove it and open "
                 "ts2.lua again from that folder." % (old_name, *want, lua_dir))
         else:
-            _ts2_say(ctx,
-                "[TS2] ts2.lua was missing from %s, so I put v%d.%d.%d there. Open it "
-                "in BizHawk's Lua Console." % (lua_dir, *want))
+            logging.getLogger("Client").info(
+                "[TS2] Put ts2.lua v%d.%d.%d in %s." % (*want, lua_dir))
         return want
 
     _TS2_DEBUG_DIR = "ts2_debug"
@@ -239,6 +244,11 @@ try:
     async def _ts2_lua_watchdog(ctx):
         """Guard 2: explain a BizHawk connection that never comes."""
         import asyncio
+        # 4.0.0: only for the PS1 version (BizHawk), once that's been chosen.
+        while getattr(ctx, "ts2_platform", "ps1") is None and not ctx.exit_event.is_set():
+            await asyncio.sleep(0.5)
+        if getattr(ctx, "ts2_platform", "ps1") == "pc":
+            return
         want = None
         try:
             want = _ts2_check_installed_lua(ctx)
@@ -254,6 +264,7 @@ try:
             lua_dir = Utils.local_path("data", "lua")
         except Exception:
             return
+        import time as _time
         waited, hinted = 0, False
         while not ctx.exit_event.is_set():
             try:
@@ -261,22 +272,30 @@ try:
                 return
             except asyncio.TimeoutError:
                 pass
+            plat = getattr(ctx, "ts2_platform", "ps1")
+            if plat == "pc":
+                return                  # 4.0.0: no BizHawk on the PC version
+            if plat is None:
+                waited = 0              # still choosing PS1 or PC
+                continue
             status = getattr(getattr(ctx, "bizhawk_ctx", None), "connection_status", None)
             if status == ConnectionStatus.CONNECTED:
                 waited, hinted = 0, False
+                continue
+            # 4.0.0: the client opens BizHawk itself once the player connects to
+            # the room, so only speak up when that's done and it's still quiet.
+            bh = getattr(ctx, "_ts2_bh_state", None)
+            if not _ts2_room_connected(ctx) or bh in (None, "waiting") or \
+                    (bh == "launched" and _time.time() - getattr(ctx, "_ts2_bh_time", 0) < 90):
+                waited = 0
                 continue
             waited += 5
             if waited >= _TS2_NO_BIZHAWK_HINT_SECONDS and not hinted:
                 hinted = True
                 _ts2_say(ctx,
-                    "[TS2] Still no connection to BizHawk. Check BizHawk's Lua Console:\n"
-                    "  - ts2.lua should be listed and running (not paused or stopped).\n"
-                    "  - It should print \"(connector v%s)\" and then \"Looking for "
-                    "client...\". If it stops at \"Waiting for Python client to write "
-                    "settings...\" with no version number, that ts2.lua is an old "
-                    "release.\n"
-                    "  - Open ts2.lua from %s, not from Downloads or anywhere else."
-                    % ("%d.%d.%d" % want if want else "3.x", lua_dir))
+                    "[TS2] BizHawk still isn't connected. In BizHawk, open Tools > Lua Console: "
+                    "ts2.lua (v%s) should be there and running. /launch opens BizHawk again."
+                    % ("%d.%d.%d" % want if want else "?"))
 
     async def _ts2_show_commands(ctx):
         """3.4.1: our commands are in /help from the start, and listed once in
@@ -321,6 +340,116 @@ try:
         BizHawkClientContext.server_auth = server_auth
         BizHawkClientContext._ts2_auth_guard = True
 
+    def _install_fast_bizhawk_connect():
+        """4.0.0: find BizHawk in a second, not ten. The stock connect tries
+        BizHawk's 5 ports one after another, and on Windows a port nobody
+        listens on takes about 2 seconds to refuse, so one round can take ~10 s
+        and a ts2.lua that starts listening just after a round began waited
+        that long. This tries the 5 at once and keeps the first that answers,
+        straight away: ts2.lua drops a connection that says nothing right after
+        it's accepted, so waiting for the other ports first (as the first try
+        at this did) lost every connection. Only this client's process."""
+        import asyncio
+        import worlds._bizhawk as B
+        import worlds._bizhawk.context as BC
+        if getattr(BC, "_ts2_fast_connect", False):
+            return
+
+        async def connect(bh) -> bool:
+            start = 0 if bh._port is None else bh._port - B.BIZHAWK_SOCKET_PORT_RANGE_START
+            n = B.BIZHAWK_SOCKET_PORT_RANGE_SIZE
+            ports = [B.BIZHAWK_SOCKET_PORT_RANGE_START + (start + i) % n for i in range(n)]
+
+            async def one(port):
+                try:
+                    return port, await asyncio.wait_for(asyncio.open_connection("127.0.0.1", port), 1.5)
+                except (asyncio.TimeoutError, OSError):
+                    return port, None
+
+            def close_late(task):
+                # One that connects after we've picked: hang up on it.
+                if task.cancelled() or task.exception() is not None:
+                    return
+                streams = task.result()[1]
+                if streams is not None:
+                    streams[1].close()
+            pending = {asyncio.ensure_future(one(p)) for p in ports}
+            chosen = None
+            try:
+                while pending and chosen is None:
+                    done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+                    for task in done:
+                        port, streams = task.result()
+                        if streams is None:
+                            continue
+                        if chosen is None:
+                            chosen = (port, streams)
+                        else:
+                            streams[1].close()  # another BizHawk: leave it be
+            finally:
+                for task in pending:
+                    task.add_done_callback(close_late)
+                    task.cancel()
+            if chosen is None:
+                bh.streams = None
+                bh.connection_status = B.ConnectionStatus.NOT_CONNECTED
+                return False
+            bh._port, bh.streams = chosen
+            bh.connection_status = B.ConnectionStatus.TENTATIVE
+            return True
+
+        BC.connect = connect
+        BC._ts2_fast_connect = True
+
+    def _install_boot_quiet():
+        """4.0.0: BizHawk now connects during the boot, while ts2.lua is held
+        until the main menu, so for that while the client can't recognise the
+        game and the stock client would say "No handler was found for this
+        game...". Said in our words instead while the client's own BizHawk is
+        booting; any other time the stock message goes through."""
+        import logging
+        import time as _time
+        lg = logging.getLogger("Client")
+        if any(getattr(f, "_ts2_boot_quiet", False) for f in lg.filters):
+            return
+
+        class _BootQuiet(logging.Filter):
+            _ts2_boot_quiet = True
+            ctx = None
+
+            def filter(self, record):
+                try:
+                    msg = record.getMessage()
+                except Exception:
+                    return True
+                ctx = _BootQuiet.ctx
+                if msg.endswith("Waiting to connect to BizHawk..."):
+                    # 4.0.0: before the room is connected, say what happens
+                    # next instead: connecting opens the game.
+                    if ctx is None or getattr(ctx, "_ts2_bh_state", None) != "waiting" or \
+                            getattr(ctx, "_ts2_room_time", None) is not None:
+                        return True
+                    text = ("[TS2] Connect to your room (the box at the top) and the client opens "
+                            "BizHawk with Toy Story 2 for you.")
+                    if not getattr(ctx, "_ts2_paths_ready", True):
+                        text += (" The first time, it asks where BizHawk (EmuHawk.exe) and your "
+                                 "Toy Story 2 disc image are.")
+                    record.msg, record.args = text, ()
+                    return True
+                if "No handler was found for this game" not in msg:
+                    return True
+                if ctx is None or getattr(ctx, "_ts2_bh_state", None) != "launched" or \
+                        _time.time() - getattr(ctx, "_ts2_bh_time", 0) > 300:
+                    return True
+                record.msg, record.args = ("[TS2] BizHawk connected. The game is starting up; "
+                                           "ts2.lua takes over on the main menu."), ()
+                return True
+
+        lg.addFilter(_BootQuiet())
+        _TS2_BOOT_QUIET["cls"] = _BootQuiet
+
+    _TS2_BOOT_QUIET = {}
+
     def _install_lua_watchdog():
         """Start _ts2_lua_watchdog with every client context. run_cli is called
         once, inside the running loop, by both launch paths. Idempotent."""
@@ -350,54 +479,579 @@ try:
         except Exception:
             return False
 
-    def _run_ts2_with_tracker(*args):
-        """Run a combined BizHawk + Universal Tracker client so the tracker shows
-        as an embedded "Tracker Page" tab in this window.
+    # ── PS1: OPEN BIZHAWK FOR THE PLAYER (4.0.0) ──────────────
+    # Choosing PS1 with no BizHawk connected opens EmuHawk (Archipelago's own
+    # BizHawk setting, emuhawk_path) on the disc image (toystory2_options in
+    # host.yaml; asked for once), with ts2_autostart.lua: a small script that
+    # waits until the game has booted to its title screen and then runs ts2.lua
+    # -- the setup guide's "load the script on the title screen" done for them.
+    _TS2_AUTOSTART = """-- ts2_autostart.lua: written by the Toy Story 2 Client each time it opens
+-- BizHawk for you. It hurries the game to its main menu, then runs ts2.lua
+-- there (the setup guide's "load the script on the title screen after
+-- pressing Start", done for you; loading it during the boot can stop your
+-- starting items applying):
+--   * the boot runs at full speed, muted and without drawing;
+--   * the copyright and ESRB pictures skip with Start straight away (what
+--     ToyStory2Fix's SkipSplash does on PC), and the game is told it has
+--     already shown its intro, so that Start jumps past the logo movies and
+--     the intro movie too, the way the game does after its first time
+--     through;
+--   * Start also gets past the Press Start screen;
+--   * ts2.lua is loaded on the first frame, held (TS2_HOLD): its connector
+--     listens straight away, so the client connects during the boot, but the
+--     game side doesn't run and the client can't see or change anything yet;
+--   * on the main menu the game's code is put back, it goes back to normal
+--     speed and lets ts2.lua go, so everything starts there at once.
+-- Measured on the real game (4.0.0): 0x0A1044 counts the loads and 0x0A1460
+-- is the front end's screen (4 = Press Start, 3 = the main menu, 0 before).
+-- Each run writes what it saw to ts2_debug/ts2_boot_log.txt.
+local TS2 = [==[%(ts2)s]==]
+local LOG = [==[%(log)s]==]
+local LOADS, SCREEN, FLAG = 0x0A1044, 0x0A1460, 0x0A1670
+local FIRST_PICTURE_LOAD = 5         -- 0x0A1044 when the pictures are up
+local PRESS_START, MAIN_MENU = 4, 3  -- 0x0A1460
+local PRESS_EVERY = 20               -- frames between Start presses (a held button is one press)
+local SETTLE = 30                    -- frames the main menu has to stay up first
+local GIVE_UP = 240 * 60             -- run ts2.lua anyway after this many frames
+
+-- The picture routine (front-end code, in RAM only while the front end is
+-- loaded). Every word must match before anything is written.
+local FORM = {
+    {0x0D9730, 0x24100258},   -- addiu s0,zero,600   (10 seconds)
+    {0x0D9734, 0x3C02800A},   -- lui   v0,0x800a
+    {0x0D9738, 0x84421670},   -- lh    v0,0x1670(v0) (the "seen the intro" flag)
+    {0x0D9744, 0x2411012C},   -- addiu s1,zero,300   (skippable after 5 s, first time)
+    {0x0D9748, 0x24110258},   -- addiu s1,zero,600
+}
+local CMP = {0x0D97EC, 0x0D9830}     -- "time left under the limit?" for Start, X/O/Tri/Sq
+local CMP_VANILLA = 0x0211102A       -- slt   v0,s0,s1
+local CMP_PATCHED = 0x24020001       -- addiu v0,zero,1  (always yes: skip at once)
+
+local mm = mainmemory
+local log = io.open(LOG, "w")
+local function note(s) if log then log:write(s, "\\n"); log:flush() end end
+local function try(f, ...) local ok = pcall(f, ...); return ok end
+local function form_ok()
+    for _, f in ipairs(FORM) do
+        if mm.read_u32_le(f[1]) ~= f[2] then return false end
+    end
+    for _, a in ipairs(CMP) do
+        local w = mm.read_u32_le(a)
+        if w ~= CMP_VANILLA and w ~= CMP_PATCHED then return false end
+    end
+    return true
+end
+local function set_cmp(on)
+    for _, a in ipairs(CMP) do mm.write_u32_le(a, on and CMP_PATCHED or CMP_VANILLA) end
+end
+local sound_was = true
+do local ok, v = pcall(client.GetSoundOn); if ok and v ~= nil then sound_was = v end end
+local function fast(on)
+    if on then
+        try(client.SetSoundOn, false)
+        try(emu.limitframerate, false); try(client.speedmode, 6400); try(client.invisibleemulation, true)
+    else
+        try(client.invisibleemulation, false); try(client.speedmode, 100); try(emu.limitframerate, true)
+        try(client.SetSoundOn, sound_was)
+    end
+end
+local function restore()
+    if form_ok() then set_cmp(false) end
+end
+event.onexit(function() restore(); fast(false) end)
+
+note("ts2_autostart: started at frame " .. emu.framecount())
+-- A ts2.lua from before 4.0.0's hold would never hand back: load that one
+-- on the menu, the old way.
+local held = false
+do
+    local f = io.open(TS2, "r")
+    local text = f and f:read("a")
+    if f then f:close() end
+    held = text ~= nil and text:find("TS2_EMBEDDED", 1, true) ~= nil
+end
+if held then
+    TS2_HOLD, TS2_EMBEDDED = true, true
+    local ok, err = pcall(dofile, TS2)
+    if not ok then
+        note("ts2.lua failed to load: " .. tostring(err))
+        print("[TS2] ts2.lua failed to load: " .. tostring(err))
+    end
+end
+note("ts2.lua loaded and held: " .. tostring(held))
+fast(true)
+local frame, menu, last, patched = 0, 0, nil, false
+while true do
+    frame = frame + 1
+    local loads, screen = mm.read_u8(LOADS), mm.read_u8(SCREEN)
+    local key = loads .. "/" .. screen
+    if key ~= last then
+        note(string.format("frame %%6d  loads %%3d  screen %%3d", frame, loads, screen))
+        last = key
+    end
+    if screen == MAIN_MENU then
+        menu = menu + 1
+        if menu >= SETTLE then note("main menu at frame " .. frame); break end
+    else
+        menu = 0
+        if form_ok() then
+            if not patched then note("pictures made skippable at frame " .. frame); patched = true end
+            set_cmp(true)
+            mm.write_u16_le(FLAG, 1)
+        end
+        -- Start through the pictures, the movies and Press Start; never on the menu.
+        if (loads >= FIRST_PICTURE_LOAD or screen == PRESS_START) and frame %% PRESS_EVERY == 0 then
+            try(joypad.set, {["P1 Start"] = true})
+        end
+    end
+    if frame >= GIVE_UP then note("gave up waiting for the main menu at frame " .. frame); break end
+    emu.frameadvance()
+end
+restore()
+fast(false)
+if log then log:close() end
+if held then
+    TS2_HOLD = false
+    print("[TS2] Main menu reached: ts2.lua is running.")
+    while true do emu.frameadvance() end
+end
+print("[TS2] Main menu reached: starting ts2.lua")
+dofile(TS2)
+"""
+
+    def _ts2_process_running(exe_name):
+        """Windows: is a program with this file name running? (False elsewhere.)"""
+        import os
+        import subprocess
+        if os.name != "nt":
+            return False
+        try:
+            out = subprocess.run(["tasklist", "/FI", f"IMAGENAME eq {exe_name}", "/NH", "/FO", "CSV"],
+                                 capture_output=True, text=True, timeout=5,
+                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
+            return f'"{exe_name.lower()}"' in out.lower()
+        except Exception:
+            return False
+
+    def _ts2_room_connected(ctx):
+        """Has the player connected to the room (RoomInfo arrived)? On PS1 the
+        slot only logs in once BizHawk is there, so this is the "connected" that
+        can come first."""
+        return ctx.server is not None and bool(getattr(ctx, "server_seed_name", None)
+                                               or getattr(ctx, "seed_name", None))
+
+    def _ts2_is_admin():
+        try:
+            import ctypes
+            return bool(ctypes.windll.shell32.IsUserAnAdmin())
+        except Exception:
+            return False
+
+    def _ts2_start_bizhawk(emu, lua, disc):
+        """Start EmuHawk. If Archipelago itself is running as administrator,
+        BizHawk would inherit that and warn about it, so it is started through
+        Explorer instead, which runs it as the normal user."""
+        import os
+        import subprocess
+        import Utils
+        if os.name == "nt" and _ts2_is_admin():
+            cmd = os.path.join(Utils.local_path("data", "lua"), "ts2_open_bizhawk.cmd")
+            with open(cmd, "w", encoding="utf-8") as f:
+                f.write('@echo off\r\nstart "" /D "%s" "%s" "--lua=%s" "%s"\r\n'
+                        % (os.path.dirname(emu), emu, lua, os.path.realpath(disc)))
+            subprocess.Popen(["explorer.exe", cmd])
+            return
+        subprocess.Popen([emu, f"--lua={lua}", os.path.realpath(disc)],
+                         cwd=os.path.dirname(emu) or None, stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def _ts2_launch_setup():
+        """(launch_bizhawk is on, BizHawk and the disc image are both set in
+        host.yaml and exist), read without opening the file pickers that
+        reading those settings normally opens when one is missing."""
+        try:
+            import settings as S
+            st = S.get_settings()
+            bh, t2 = st.bizhawkclient_options, st.toystory2_options
+            launch = bool(object.__getattribute__(t2, "launch_bizhawk"))
+            ready = True
+            for group, name in ((bh, "emuhawk_path"), (t2, "disc_image")):
+                path = object.__getattribute__(group, name)
+                ready = ready and bool(path) and path.exists()
+            return launch, ready
+        except Exception:
+            return True, False
+
+    async def _ts2_ps1_autolaunch(ctx, force=False):
+        """Open BizHawk with Toy Story 2 and ts2.lua, once the player has
+        connected to the room, unless BizHawk is already there."""
+        import asyncio
+        import os
+        import time
+        import Utils
+        from worlds._bizhawk import ConnectionStatus
+        log = logging.getLogger("Client")
+
+        def connected():
+            st = getattr(getattr(ctx, "bizhawk_ctx", None), "connection_status", None)
+            return st == ConnectionStatus.CONNECTED
+        if not force:
+            # Only when it will open BizHawk: the watcher's "Waiting to connect
+            # to BizHawk..." is then said as "connect to your room" (see
+            # _install_boot_quiet).
+            launch, ctx._ts2_paths_ready = _ts2_launch_setup()
+            if not launch:
+                ctx._ts2_bh_state = "manual"
+                return
+            if _TS2_BOOT_QUIET.get("cls") is not None:
+                _TS2_BOOT_QUIET["cls"].ctx = ctx
+            ctx._ts2_bh_state = "waiting"
+            # 1. The player connects to the room first.
+            while not _ts2_room_connected(ctx):
+                if ctx.exit_event.is_set():
+                    return
+                await asyncio.sleep(0.5)
+            # 2. A BizHawk they already opened gets 5 seconds from when the
+            #    room answered to connect (usually over while they type their
+            #    slot name).
+            while time.time() - (getattr(ctx, "_ts2_room_time", None) or time.time()) < 5:
+                if connected() or ctx.exit_event.is_set():
+                    ctx._ts2_bh_state = "manual"
+                    return
+                await asyncio.sleep(0.5)
+            if connected():
+                ctx._ts2_bh_state = "manual"
+                return
+        if connected():
+            log.info("[TS2] BizHawk is already connected.")
+            ctx._ts2_bh_state = "manual"
+            return
+        loop = asyncio.get_running_loop()
+        try:
+            import settings as S
+            if not force and not await loop.run_in_executor(
+                    None, lambda: bool(S.get_settings().toystory2_options.launch_bizhawk)):
+                ctx._ts2_bh_state = "manual"
+                return
+        except Exception:
+            pass
+        if _ts2_process_running("EmuHawk.exe"):
+            ctx._ts2_bh_state = "manual"
+            _ts2_say(ctx, "[TS2] BizHawk is open but ts2.lua isn't connected. In BizHawk: Tools > Lua "
+                          "Console, then open ts2.lua from %s (on the title screen)."
+                     % Utils.local_path("data", "lua"))
+            return
+        try:
+            _ts2_check_installed_lua(ctx, quiet=True)   # the current ts2.lua is in data/lua
+        except Exception:
+            log.debug("[TS2] lua check failed", exc_info=True)
+
+        # The slot name (and password) first, checked against the room, so the
+        # game logs in the moment ts2.lua connects.
+        if not await _ts2_ask_slot(ctx):
+            ctx._ts2_bh_state = "manual"
+            return
+        if connected():
+            ctx._ts2_bh_state = "manual"
+            return
+
+        def paths():
+            import settings as S
+            st = S.get_settings()
+            emu = st.bizhawkclient_options.emuhawk_path    # asks for it the first time
+            disc = st.toystory2_options.disc_image         # asks for it the first time
+            try:
+                st.save()
+            except Exception:
+                pass
+            return str(emu), str(disc)
+        try:
+            emu, disc = await loop.run_in_executor(None, paths)
+        except Exception as exc:
+            ctx._ts2_bh_state = "manual"
+            _ts2_say(ctx, "[TS2] Couldn't open BizHawk for you (%s). Open it yourself, load the game "
+                          "and ts2.lua, or type /launch to try again." % exc)
+            return
+        lua_dir = Utils.local_path("data", "lua")
+        dbg = os.path.join(lua_dir, _TS2_DEBUG_DIR)
+        try:
+            os.makedirs(dbg, exist_ok=True)
+            lua = os.path.join(lua_dir, "ts2_autostart.lua")
+            text = _TS2_AUTOSTART % {"ts2": os.path.join(lua_dir, "ts2.lua"),
+                                     "log": os.path.join(dbg, "ts2_boot_log.txt")}
+            with open(lua, "w", encoding="utf-8") as f:
+                f.write(text)
+            _ts2_start_bizhawk(emu, lua, disc)
+        except Exception as exc:
+            ctx._ts2_bh_state = "manual"
+            _ts2_say(ctx, "[TS2] Couldn't start BizHawk (%s). Check emuhawk_path under "
+                          "bizhawkclient_options in host.yaml, or open it yourself." % exc)
+            return
+        ctx._ts2_bh_state, ctx._ts2_bh_time = "launched", time.time()
+        if _TS2_BOOT_QUIET.get("cls") is not None:
+            _TS2_BOOT_QUIET["cls"].ctx = ctx
+        log.info("[TS2] Opening BizHawk with Toy Story 2. It hurries to the main menu, and ts2.lua "
+                 "starts by itself there.")
+
+    async def _ts2_ask_slot(ctx):
+        """4.0.0: before BizHawk opens, ask for the slot name (and the room's
+        password, if it has one) and check them with a quick tracker login, so
+        the game logs in as soon as ts2.lua connects. A name from an
+        archipelago:// link is checked the same way. Only one prompt at a
+        time: a second caller waits for the one that's up and shares its
+        answer. False if the client is closing."""
+        import asyncio
+        import sys as _sys
+        log = logging.getLogger("Client")
+        P = _sys.modules.get(__name__ + ".pc_launcher")
+        while getattr(ctx, "_ts2_asking_slot", False):
+            if ctx.exit_event.is_set():
+                return False
+            await asyncio.sleep(0.2)
+        if getattr(ctx, "_ts2_slot_ok", False) and (ctx.auth or getattr(ctx, "username", None)):
+            if not ctx.auth:
+                ctx.auth = ctx.username
+            return True
+        ctx._ts2_asking_slot = True
+        try:
+            while not ctx.exit_event.is_set():
+                # The room connection dropped (it reconnects by itself): wait
+                # for it rather than give up and ask all over again.
+                if ctx.server is None or ctx.server.socket is None or ctx.server.socket.closed:
+                    await asyncio.sleep(0.5)
+                    continue
+                if not ctx.auth:
+                    ctx.auth = getattr(ctx, "username", None) or None
+                if not ctx.auth:
+                    log.info("Enter slot name:")     # the words every client uses
+                    name = (await ctx.console_input() or "").strip()
+                    if not name:
+                        continue
+                    ctx.auth = name
+                if P is None:
+                    return True
+                res = await P.test_connection_async(ctx.server_address or "", ctx.auth,
+                                                    ctx.password or "")
+                if res.ok:
+                    ctx._ts2_slot_ok = True
+                    ctx.username = ctx.auth     # kept if the room connection drops
+                    return True
+                msg = res.message
+                if "password" in msg.lower():
+                    if ctx.password:
+                        log.error("[TS2] " + msg)
+                    log.info("Enter the password required to join this game:")
+                    ctx.password = (await ctx.console_input() or "") or None
+                elif msg in (P.REFUSED["InvalidSlot"].format(slot=ctx.auth),
+                             P.REFUSED["InvalidGame"].format(slot=ctx.auth)) \
+                        or "not Toy Story 2" in msg:
+                    log.error("[TS2] " + msg)
+                    ctx.auth = None
+                else:
+                    # Couldn't check (network, a sleeping room...): carry on;
+                    # the real login says what's wrong, if anything.
+                    log.debug(f"[TS2] slot check skipped: {msg}")
+                    ctx._ts2_slot_ok = True
+                    ctx.username = ctx.auth
+                    return True
+            return False
+        finally:
+            ctx._ts2_asking_slot = False
+
+    _TS2_UT_URL = "https://github.com/FarisTheAncient/Archipelago/releases"
+
+    async def _ts2_warn_no_ut(ctx):
+        """4.0.0: say what's missing without Universal Tracker, and where it is."""
+        import asyncio
+        import sys as _sys
+        await asyncio.sleep(1.5)
+        mod = _sys.modules.get(__name__ + ".ts2_client")
+        text = ("[TS2] Universal Tracker isn't installed, so you're missing the Tracker and Map tabs "
+                "and /explain. Get the Universal Tracker apworld (the newest \"Tracker\" release), "
+                "put it in Archipelago's custom_worlds folder and reopen the client: ")
+        if mod is not None:
+            mod._send_parts(ctx, [{"type": "color", "color": "red", "text": text},
+                                  {"type": "color", "color": "blue", "text": _TS2_UT_URL, "refs": [_TS2_UT_URL]}])
+        else:
+            logging.getLogger("Client").warning(text + _TS2_UT_URL)
+
+    def _ts2_platform_prompt(manager):
+        """4.0.0: ask PS1 or PC when the window opens (unless --ps1 / --pc
+        already said)."""
+        ctx = getattr(manager, "ctx", None)
+        if ctx is None or not hasattr(ctx, "ts2_choose_platform") or getattr(ctx, "ts2_platform", None):
+            return
+        try:
+            from kivy.clock import Clock
+            from kvui import ButtonsPrompt
+
+            def show(_dt):
+                box = {}
+
+                def answer(text):
+                    if box.get("p") is not None:
+                        box["p"].dismiss()
+                    ctx.ts2_choose_platform("pc" if text.startswith("PC") else "ps1")
+
+                box["p"] = ButtonsPrompt(
+                    "Toy Story 2",
+                    "Which version are you playing?\n\n"
+                    "PS1: the game in BizHawk with ts2.lua.\n"
+                    "PC: the PC game with the Archipelago plugin.",
+                    answer, "PS1 (BizHawk)", "PC")
+                box["p"].auto_dismiss = False
+                box["p"].open()
+            Clock.schedule_once(show, 0.5)
+        except Exception:
+            logging.getLogger("Client").exception("[TS2] platform prompt failed; using PS1")
+            ctx.ts2_choose_platform("ps1")
+
+    def _run_ts2_with_tracker(*args, use_ut: bool = True):
+        """Run the Toy Story 2 client. With Universal Tracker installed it's a
+        combined BizHawk + Universal Tracker client, so the tracker shows as an
+        embedded "Tracker Page" tab in this window; without it, the BizHawk
+        client alone.
 
         Mirrors worlds._bizhawk.context.launch's inner main(), but builds a
         context that is BOTH a BizHawkClientContext (real game integration) and a
         TrackerGameContext (UT logic + tab). A single server connection serves
         both. The stock game-watcher and patch helpers are reused as-is, so the
         version-sensitive game-integration internals are not reimplemented here.
+
+        4.0.0: PS1 or PC. On the PS1 version it's exactly the client it always
+        was. On PC the game connects by itself (the ToyStory2AP plugin), so this
+        connects to the same slot as a TRACKER -- no BizHawk, no checks, no
+        deaths -- for the window: the log, the tracker, Missions and commands.
+        It also saves the room into the plugin's INI and starts the game (see
+        ts2_client.pc_after_connect). The choice is asked when the window opens
+        (or --ps1 / --pc), and nothing logs in until it's made.
         """
         import asyncio
+        import sys as _sys
+        import time
         import Utils
-        from CommonClient import get_base_parser, server_loop, gui_enabled, logger
+        from CommonClient import CommonContext, get_base_parser, server_loop, gui_enabled, logger
+        from worlds._bizhawk import ConnectionStatus
         from worlds._bizhawk.context import (
             BizHawkClientContext, _game_watcher, _patch_and_run_game,
         )
-        from worlds.tracker.TrackerClient import (
-            TrackerGameContext, TrackerCommandProcessor,
-        )
+        if use_ut:
+            from worlds.tracker.TrackerClient import (
+                TrackerGameContext, TrackerCommandProcessor,
+            )
+            # Keep BOTH BizHawk's (/bh, /toggle_text) and UT's (/load_map, ...)
+            # slash-commands by combining their command processors.
+            _CmdProc = type(
+                "ToyStory2TrackerCommandProcessor",
+                (TrackerCommandProcessor, BizHawkClientContext.command_processor),
+                {},
+            )
+            _bases = (TrackerGameContext, BizHawkClientContext)
+            _tags = TrackerGameContext.tags - {"Tracker"}
+        else:
+            _CmdProc = BizHawkClientContext.command_processor
+            _bases = (BizHawkClientContext,)
+            _tags = BizHawkClientContext.tags
 
-        # Keep BOTH BizHawk's (/bh, /toggle_text) and UT's (/load_map, ...)
-        # slash-commands by combining their command processors.
-        _CmdProc = type(
-            "ToyStory2TrackerCommandProcessor",
-            (TrackerCommandProcessor, BizHawkClientContext.command_processor),
-            {},
-        )
-
-        class ToyStory2TrackerContext(TrackerGameContext, BizHawkClientContext):
+        class ToyStory2TrackerContext(*_bases):
             """One connection, two jobs: drives the BizHawk game integration and
             renders UT's in-logic tracker tab at the same time."""
             command_processor = _CmdProc
             # Connect as the real game slot, NOT as a read-only tracker: drop the
             # "Tracker" tag that TrackerGameContext would otherwise add.
-            tags = TrackerGameContext.tags - {"Tracker"}
+            tags = _tags
 
             def __init__(self, server_address, password):
                 # TrackerGameContext.__init__ chains into BizHawkClientContext's
                 # via super(), so both halves initialise from this one call.
                 super().__init__(server_address, password)
+                self.ts2_platform = None        # "ps1" / "pc" once chosen
+                self.ts2_pc = False
+                self._ts2_chosen = asyncio.Event()
+                self._ts2_watcher = None
+                self._ts2_room_time = None      # when the room first answered
+                self._ts2_ask_task = None       # the slot name prompt, while it's up
+
+            def ts2_choose_platform(self, platform: str) -> None:
+                if self._ts2_chosen.is_set():
+                    return
+                self.ts2_platform = platform
+                self.ts2_pc = platform == "pc"
+                log = logging.getLogger("Client")
+                if self.ts2_pc:
+                    # A tracker on the slot: receives items (for the tracker and
+                    # Missions), sends nothing.
+                    self.tags = set(self.tags) | {"Tracker"}
+                    self.items_handling = 0b111
+                    mod = _sys.modules.get(__name__ + ".ts2_client")
+                    if mod is not None:
+                        self.client_handler = mod.ToyStory2Client()
+                    log.info("[TS2] Playing the PC version.")
+                    if mod is not None:
+                        try:
+                            mod.pc_check_now(self)
+                        except Exception:
+                            log.debug("[TS2] PC check failed", exc_info=True)
+                else:
+                    self._ts2_watcher = asyncio.create_task(_game_watcher(self), name="GameWatcher")
+                    log.info("[TS2] Playing the PS1 version (BizHawk).")
+                    self.ts2_ps1_launch = lambda force=True: _ts2_ps1_autolaunch(self, force)
+                    asyncio.create_task(_ts2_ps1_autolaunch(self), name="TS2OpenBizHawk")
+                self._ts2_chosen.set()
+
+            async def _ts2_ask_then_login(self, password_requested):
+                if not await _ts2_ask_slot(self):
+                    return
+                # Then log in as usual ("Awaiting connection to BizHawk..."). A
+                # BizHawk that's connected meanwhile is logged in by its watcher.
+                if self.bizhawk_ctx.connection_status != ConnectionStatus.CONNECTED and \
+                        self.server is not None and self.server.socket is not None and \
+                        not self.server.socket.closed:
+                    await self.server_auth(password_requested)
 
             def on_package(self, cmd, args):
                 # UT's on_package does NOT call super(), so invoke both explicitly:
                 # the game handler first, then the tracker.
                 BizHawkClientContext.on_package(self, cmd, args)
-                TrackerGameContext.on_package(self, cmd, args)
+                if use_ut:
+                    TrackerGameContext.on_package(self, cmd, args)
 
             async def server_auth(self, password_requested: bool = False):
+                await self._ts2_chosen.wait()
+                if self.ts2_pc:
+                    if use_ut:
+                        await TrackerGameContext.server_auth(self, password_requested)
+                    else:
+                        if password_requested and not self.password:
+                            await CommonContext.server_auth(self, password_requested)
+                        await self.get_username()
+                        await self.send_connect(game="")
+                    return
+                # 4.0.0: while the slot name is being asked for before BizHawk
+                # opens, a BizHawk that connects anyway waits for it (one
+                # prompt, not two). Only then: the room's own login call comes
+                # from the message loop, and BizHawk's flow returns at once
+                # without BizHawk, so that one must not wait.
+                while getattr(self, "_ts2_asking_slot", False) and \
+                        self.bizhawk_ctx.connection_status == ConnectionStatus.CONNECTED:
+                    await asyncio.sleep(0.2)
+                # 4.0.0: the slot name (and password) come first, the moment the
+                # room answers, like any other client, and are checked with the
+                # room; then BizHawk opens and logs in with them by itself.
+                if self._ts2_room_time is None:
+                    self._ts2_room_time = time.time()
+                if not getattr(self, "_ts2_slot_ok", False) and \
+                        self.bizhawk_ctx.connection_status != ConnectionStatus.CONNECTED:
+                    # Asked on the side, not in here: this call comes from the
+                    # room's message loop, which shouldn't sit waiting on the
+                    # player's typing (if the room connection dropped meanwhile,
+                    # its reconnect asked a second time). One prompt at a time:
+                    # a reconnect while it's up just leaves it be.
+                    task = self._ts2_ask_task
+                    if task is None or task.done():
+                        self._ts2_ask_task = asyncio.create_task(
+                            self._ts2_ask_then_login(password_requested), name="TS2SlotName")
+                    return
                 # Authenticate using BizHawk's flow (waits for the emulator, takes
                 # auth from the ROM handler, normal game connect).
                 await BizHawkClientContext.server_auth(self, password_requested)
@@ -405,7 +1059,8 @@ try:
             def make_gui(self):
                 # UT's make_gui wraps the (title-patched) BizHawk manager and adds
                 # the "Tracker Page" tab via build(); re-assert our title on top.
-                manager_cls = TrackerGameContext.make_gui(self)
+                manager_cls = (TrackerGameContext.make_gui(self) if use_ut
+                               else BizHawkClientContext.make_gui(self))
 
                 class ToyStory2TrackerManager(manager_cls):
                     base_title = "Archipelago Toy Story 2 Client"
@@ -413,6 +1068,7 @@ try:
                     def build(self):
                         container = super().build()
                         _ts2_add_missions_tab(self)
+                        _ts2_platform_prompt(self)
                         return container
 
                 return ToyStory2TrackerManager
@@ -420,36 +1076,61 @@ try:
         async def main():
             parser = get_base_parser()
             parser.add_argument("patch_file", default="", type=str, nargs="?",
-                                help="Path to an Archipelago patch file")
+                                help="Path to an Archipelago patch file, or a room's archipelago:// link")
+            parser.add_argument("--ps1", action="store_true", help="Play the PS1 version (BizHawk)")
+            parser.add_argument("--pc", action="store_true", help="Play the PC version")
             pargs = parser.parse_args(args)
 
-            if pargs.patch_file:
+            link_name = None
+            if pargs.patch_file.startswith("archipelago://"):
+                # A room's connect link: archipelago://slot:password@host:port
+                import urllib.parse as _up
+                url = _up.urlparse(pargs.patch_file)
+                if url.hostname:
+                    pargs.connect = f"{url.hostname}:{url.port}" if url.port else url.hostname
+                if url.username:
+                    link_name = _up.unquote(url.username)
+                if url.password and url.password != "None":
+                    pargs.password = _up.unquote(url.password)
+            elif pargs.patch_file:
                 metadata = _patch_and_run_game(pargs.patch_file)
                 if "server" in metadata:
                     pargs.connect = metadata["server"]
+                pargs.ps1 = True                      # patch files are PS1
 
             ctx = ToyStory2TrackerContext(pargs.connect, pargs.password)
+            if link_name:
+                ctx.auth = link_name
             ctx.server_task = asyncio.create_task(server_loop(ctx), name="ServerLoop")
 
             # Build the tracker's simulated world from the player's yaml. A failure
             # here (e.g. no matching yaml in Players/) must NOT take down the game
             # client, so the tab just stays empty.
-            try:
-                ctx.run_generator()
-            except Exception as exc:
-                logger.exception(exc)
-                logger.error("[TS2] Universal Tracker generation failed; the game "
-                             "client still works but the Tracker tab may be empty.")
+            if use_ut:
+                try:
+                    ctx.run_generator()
+                except Exception as exc:
+                    logger.exception(exc)
+                    logger.error("[TS2] Universal Tracker generation failed; the game "
+                                 "client still works but the Tracker tab may be empty.")
+
+            if pargs.pc:
+                ctx.ts2_choose_platform("pc")
+            elif pargs.ps1 or not gui_enabled:
+                ctx.ts2_choose_platform("ps1")
 
             if gui_enabled:
                 ctx.run_gui()
             ctx.run_cli()
+            if not use_ut:
+                asyncio.create_task(_ts2_warn_no_ut(ctx), name="TS2NoUT")
 
-            watcher_task = asyncio.create_task(_game_watcher(ctx), name="GameWatcher")
-            try:
-                await watcher_task
-            except Exception as exc:
-                logger.exception(exc)
+            await ctx._ts2_chosen.wait()
+            if ctx._ts2_watcher is not None:
+                try:
+                    await ctx._ts2_watcher
+                except Exception as exc:
+                    logger.exception(exc)
 
             await ctx.exit_event.wait()
             await ctx.shutdown()
@@ -470,6 +1151,8 @@ try:
         _install_title_wrap()
         _install_lua_watchdog()
         _install_auth_guard()
+        _install_fast_bizhawk_connect()
+        _install_boot_quiet()
         if _ts2_ut_available():
             try:
                 _run_ts2_with_tracker(*args)
@@ -477,7 +1160,16 @@ try:
             except Exception:
                 logging.getLogger("Client").exception(
                     "[TS2] Universal Tracker integration failed to start; falling "
-                    "back to the standard BizHawk client.")
+                    "back to the client without it.")
+        # 4.0.0: our own runner without Universal Tracker too, so PS1 / PC can be
+        # chosen either way. The stock BizHawk client is the last resort.
+        try:
+            _run_ts2_with_tracker(*args, use_ut=False)
+            return
+        except Exception:
+            logging.getLogger("Client").exception(
+                "[TS2] Toy Story 2 client failed to start; falling back to the "
+                "standard BizHawk client (PS1 only).")
         from worlds._bizhawk.context import launch as bizhawk_launch
         bizhawk_launch(*args)
 
@@ -502,8 +1194,11 @@ try:
         func=_launch_ts2_client,
         component_type=Type.CLIENT,
         icon="ts2_logo",
-        description="Connect to a Toy Story 2 (PS1) Archipelago game via BizHawk.",
+        game_name="Toy Story 2",
+        supports_uri=True,
+        description="Play Toy Story 2 on PS1 (BizHawk) or PC",
     ))
+
     import logging as _logging
     _logging.getLogger("Client").info(
         "[TS2] Registered Toy Story 2 Client launcher component (pkg=%s)", __name__)
@@ -685,6 +1380,36 @@ def map_page_index(tab: str) -> int:
         return _UT_MAP_ORDER.index("level_select")
 
 
+import settings as _settings
+
+
+class ToyStory2Settings(_settings.Group):
+    class DiscImage(_settings.UserFilePath):
+        """Your Toy Story 2 (USA) PS1 disc image, for opening the game in BizHawk
+        automatically (.cue, .chd, .m3u, .ccd, .iso or .bin)."""
+        description = "Toy Story 2 (USA) PS1 disc image"
+
+        def browse(self, filetypes=None, **kwargs):
+            return super().browse(filetypes=[("PS1 disc image", [".cue", ".chd", ".m3u", ".ccd", ".iso", ".bin"])],
+                                  **kwargs)
+
+    class PCGame(_settings.UserFilePath):
+        """The Toy Story 2 PC game (toy2.exe), for playing the PC version: the
+        client saves your room for it and starts it. Asked for the first time."""
+        description = "Toy Story 2 PC game (toy2.exe)"
+
+        def browse(self, filetypes=None, **kwargs):
+            return super().browse(filetypes=[("Toy Story 2 PC (toy2.exe)", [".exe"])], **kwargs)
+
+    class LaunchBizHawk(_settings.Bool):
+        """When you choose PS1 in the Toy Story 2 Client and BizHawk isn't connected,
+        open BizHawk with the game, and start ts2.lua at the title screen, for you."""
+
+    disc_image: DiscImage = DiscImage("Toy Story 2 (USA).cue")
+    launch_bizhawk: LaunchBizHawk | bool = True
+    pc_game: PCGame = PCGame("toy2.exe")
+
+
 class ToyStory2World(World):
     """
     Buzz Lightyear is on a mission to rescue Woody from the evil Al McWhiggin!
@@ -693,6 +1418,8 @@ class ToyStory2World(World):
     """
     game: ClassVar[str] = "Toy Story 2"
     web: ClassVar[WebWorld] = ToyStory2Web()
+    settings: ToyStory2Settings
+    settings_key = "toystory2_options"
     options_dataclass = ToyStory2Options
     options: ToyStory2Options
 
@@ -1443,10 +2170,11 @@ class ToyStory2World(World):
             # Full movesanity — all moves in pool
             for move in MOVE_ITEMS:
                 if move in ("Progressive Laser", "Progressive Spin"):
-                    # Only level 1 is required for logic; levels 2-3 are pure
-                    # upgrades, so the first copy is progression and the other two
-                    # are marked useful to free up the fill.
-                    for i in range(3):
+                    # Only level 1 is required for logic; levels 2-4 are pure
+                    # upgrades (4.0.0: level 1 can't charge, 2 is the game's
+                    # normal charge), so the first copy is progression and the
+                    # other three are marked useful to free up the fill.
+                    for i in range(4):
                         items_to_add.append(self._make_item(
                             move,
                             override_class=(ItemClassification.useful if i else None)))
@@ -1456,10 +2184,11 @@ class ToyStory2World(World):
             # LITE Weapons
             for move in WEAPON_MOVE_ITEMS:
                 if move in ("Progressive Laser", "Progressive Spin"):
-                    # Only level 1 is required for logic; levels 2-3 are pure
-                    # upgrades, so the first copy is progression and the other two
-                    # are marked useful to free up the fill.
-                    for i in range(3):
+                    # Only level 1 is required for logic; levels 2-4 are pure
+                    # upgrades (4.0.0: level 1 can't charge, 2 is the game's
+                    # normal charge), so the first copy is progression and the
+                    # other three are marked useful to free up the fill.
+                    for i in range(4):
                         items_to_add.append(self._make_item(
                             move,
                             override_class=(ItemClassification.useful if i else None)))
@@ -1595,12 +2324,14 @@ class ToyStory2World(World):
         # ── PRE-COLLECT MOVES IF NO MOVESANITY ───────────────
         if movesanity == 0:
             for move in MOVE_ITEMS:
-                if move == "Progressive Laser":
-                    # Laser is NOT randomized in this mode, so grant only the
-                    # first laser. Progressive Laser 2 and 3 are upgrades meant to
-                    # be found through Movesanity / LITE Weapons; granting all 3
-                    # here would rob those modes of their progression.
-                    self.multiworld.push_precollected(self._make_item("Progressive Laser"))
+                if move in ("Progressive Laser", "Progressive Spin"):
+                    # Laser and spin are NOT randomized in this mode, so grant
+                    # two levels: the game's own laser and spin, charging
+                    # included (4.0.0: level 1 can't charge). Levels 3 and 4 are
+                    # upgrades meant to be found through Movesanity / LITE
+                    # Weapons; granting them here would rob those modes.
+                    for _ in range(2):
+                        self.multiworld.push_precollected(self._make_item(move))
                 else:
                     self.multiworld.push_precollected(self._make_item(move))
         elif movesanity == 2:
@@ -1608,11 +2339,13 @@ class ToyStory2World(World):
             for move in TRAVERSAL_MOVE_ITEMS:
                 self.multiworld.push_precollected(self._make_item(move))
         elif movesanity == 3:
-            # LITE Traversal — pre-collect weapon moves. Laser isn't randomized in
-            # this mode either, so grant only the first Progressive Laser.
+            # LITE Traversal — pre-collect weapon moves. Laser and spin aren't
+            # randomized in this mode either, so grant two levels of each (the
+            # game's own, charging included), as with Movesanity off.
             for move in WEAPON_MOVE_ITEMS:
-                if move == "Progressive Laser":
-                    self.multiworld.push_precollected(self._make_item("Progressive Laser"))
+                if move in ("Progressive Laser", "Progressive Spin"):
+                    for _ in range(2):
+                        self.multiworld.push_precollected(self._make_item(move))
                 else:
                     self.multiworld.push_precollected(self._make_item(move))
 
@@ -1682,14 +2415,34 @@ class ToyStory2World(World):
                 options.evil_emperor_zurg_token_gate.value,
                 options.linear_final_showdown_token_gate.value,
             )
+        # 4.0.0 (#43): gates that ask for more tokens than there are locations
+        # to hold them (leaving room for one filler) are LOWERED to fit, as the
+        # option text says, with a warning -- so one player's settings no longer
+        # stop the whole multiworld from generating. The options themselves are
+        # changed, so the rules, the client (slot_data) and the tracker all see
+        # the lowered gate. Only when not even one token fits does it still fail.
+        room = free_slots - 1
+        if required_tokens > room >= 1:
+            gate_opts = ([options.final_showdown_token_gate] if self._is_open_mode() else
+                         [options.bombs_away_token_gate, options.slime_time_token_gate,
+                          options.toy_barn_encounter_token_gate,
+                          options.evil_emperor_zurg_token_gate,
+                          options.linear_final_showdown_token_gate])
+            lowered = []
+            for opt in gate_opts:
+                if opt.value > room:
+                    lowered.append(f"{opt.display_name} {opt.value} -> {room}")
+                    opt.value = room
+            logging.warning(
+                f"[Toy Story 2] Player {self.player} "
+                f"('{self.multiworld.get_player_name(self.player)}'): only {room} "
+                f"check location(s) can hold Pizza Planet Tokens, so token gates "
+                f"were lowered to fit: {', '.join(lowered)}.")
+            required_tokens = room
         token_count_requested = max(token_count_requested, required_tokens)
 
-        # If the gates REQUIRE more tokens than can possibly fit (leaving room for
-        # at least one filler item), the seed would be unwinnable — the player
-        # could never reach the token gate. Fail generation with a clear, helpful
-        # message instead of silently producing a stuck seed. This is the
-        # "linear + few/no sanities + default gates" trap: too few check locations
-        # to hold the tokens the gates demand.
+        # If not even one token fits, the seed can't be made winnable: fail
+        # with a clear, helpful message.
         if required_tokens > free_slots - 1:
             # Say WHICH setting ate the space, not just that it is gone. The
             # usual culprit is coins: Coin Bundle items and coin check locations
@@ -2174,3 +2927,4 @@ class ToyStory2World(World):
 # Register the BizHawk client handler. This import must happen so the
 # ToyStory2Client subclass of BizHawkClient is loaded and discoverable.
 from . import ts2_client  # noqa: E402, F401
+from . import pc_launcher  # noqa: E402, F401  (4.0.0: the PC version's helpers, looked up by ts2_client)
